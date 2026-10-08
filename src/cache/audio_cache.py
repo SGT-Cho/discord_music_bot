@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -12,6 +13,19 @@ from ..utils.redaction import redact_input
 from ..i18n import t
 
 logger = logging.getLogger(__name__)
+
+
+class _DownloadLogger:
+    """Keep yt-dlp's own errors from exposing signed media URLs."""
+
+    def debug(self, message):
+        pass
+
+    def warning(self, message):
+        logger.warning("[Cache yt-dlp] %s", redact_input(message))
+
+    def error(self, message):
+        logger.warning("[Cache yt-dlp] %s", redact_input(message))
 
 
 class AudioCacheManager:
@@ -64,6 +78,13 @@ class AudioCacheManager:
 
     def _tmp_path(self, video_id: str) -> Path:
         return self.cache_dir / f"{video_id}.tmp.mp3"
+
+    def _cleanup_temp_files(self, video_id: str):
+        for path in self.cache_dir.glob(f"{video_id}.tmp.*"):
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
     def is_cached(self, video_id: str) -> bool:
         """Check that the cached MP3 file exists and is larger than 0 bytes"""
@@ -123,6 +144,7 @@ class AudioCacheManager:
 
             try:
                 logger.info(f"[Cache] Downloading: {video_id} ({redact_input(webpage_url)})")
+                self._cleanup_temp_files(video_id)
 
                 ydl_opts = {
                     'format': 'bestaudio/best',
@@ -132,6 +154,9 @@ class AudioCacheManager:
                     'nocheckcertificate': False,
                     'quiet': True,
                     'no_warnings': True,
+                    'noprogress': True,
+                    'logger': _DownloadLogger(),
+                    'cachedir': False,
                     'source_address': '0.0.0.0',
                     'socket_timeout': 30,
                     'retries': 3,
@@ -146,26 +171,37 @@ class AudioCacheManager:
 
                 def _download():
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        ydl.download([webpage_url])
+                        status = ydl.download([webpage_url])
+                        if status:
+                            raise yt_dlp.utils.DownloadError(f"Downloader exited with status {status}")
 
-                await loop.run_in_executor(None, _download)
-
-                # The yt-dlp postprocessor converts to a .mp3 extension, but
-                # the actual filename may differ because of the outtmpl pattern
-                # Find the tmp file: {video_id}.tmp.mp3 form
-                actual_tmp = None
-                for f in self.cache_dir.iterdir():
-                    if f.name.startswith(f"{video_id}.tmp") and f.name.endswith('.mp3') and f.stat().st_size > 0:
-                        actual_tmp = f
+                # yt-dlp's HTTP retries do not retry 403. Resolve the webpage
+                # again with a fresh instance, rather than reusing the rejected
+                # media URL or resuming a partial file from that request.
+                for attempt in range(1, 4):
+                    try:
+                        await loop.run_in_executor(None, _download)
+                    except yt_dlp.utils.DownloadError as error:
+                        if attempt == 3 or not re.search(r"\bHTTP(?:\s+Error)?\s+403\b", str(error), re.I):
+                            raise
+                        self._cleanup_temp_files(video_id)
+                        delay = 2 ** attempt
+                        logger.warning(
+                            "[Cache] Retrying %s after HTTP 403 (attempt %d/3, delay %ds): %s",
+                            video_id, attempt, delay, redact_input(error),
+                        )
+                        await asyncio.sleep(delay)
+                    else:
                         break
 
-                if actual_tmp is None:
+                if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
                     logger.error(f"[Cache] Download completed but MP3 file not found for {video_id}")
+                    self._cleanup_temp_files(video_id)
                     await self._report_failure(video_id)
                     return False
 
                 # Atomic rename
-                actual_tmp.rename(final_path)
+                tmp_path.rename(final_path)
                 logger.info(f"[Cache] Cached successfully: {video_id} ({final_path.stat().st_size / 1024 / 1024:.1f}MB)")
 
                 # Save metadata JSON sidecar
@@ -175,13 +211,7 @@ class AudioCacheManager:
             except Exception as e:
                 logger.error(f"[Cache] Download error for {video_id}: {redact_input(e)}")
                 await self._report_failure(video_id, e)
-                # Clean up temp files
-                for f in self.cache_dir.iterdir():
-                    if f.name.startswith(f"{video_id}.tmp"):
-                        try:
-                            f.unlink()
-                        except OSError:
-                            pass
+                self._cleanup_temp_files(video_id)
                 return False
             finally:
                 self._downloading.discard(video_id)
