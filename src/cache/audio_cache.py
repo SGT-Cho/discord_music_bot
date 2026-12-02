@@ -1,8 +1,10 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import re
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -88,14 +90,41 @@ class AudioCacheManager:
 
     def is_cached(self, video_id: str) -> bool:
         """Check that the cached MP3 file exists and is larger than 0 bytes"""
-        path = self._mp3_path(video_id)
-        return path.exists() and path.stat().st_size > 0
+        try:
+            info = self._mp3_path(video_id).stat()
+        except OSError:
+            return False
+        return stat.S_ISREG(info.st_mode) and info.st_size > 0
 
     def get(self, video_id: str) -> Optional[str]:
         """Return the cached file path, or None if not cached"""
         if self.is_cached(video_id):
             return str(self._mp3_path(video_id))
         return None
+
+    def get_track(self, video_id: str) -> Optional[tuple[str, dict]]:
+        """Load a cached track even if the optional metadata sidecar is missing."""
+        path = self.get(video_id)
+        if path is None:
+            return None
+
+        try:
+            sidecar = json.loads(self._json_path(video_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            sidecar = {}
+        if not isinstance(sidecar, dict):
+            sidecar = {}
+
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        data = {"id": video_id, "webpage_url": url, "original_url": url, "url": path}
+        for field in ("title", "uploader", "thumbnail"):
+            value = sidecar.get(field)
+            if isinstance(value, str) and value.strip():
+                data[field] = value
+        duration = sidecar.get("duration")
+        if type(duration) in (int, float) and 0 < duration < math.inf:
+            data["duration"] = duration
+        return path, data
 
     async def _get_lock(self, video_id: str) -> asyncio.Lock:
         """Return the per-video_id lock (created lazily)"""
