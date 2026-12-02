@@ -53,6 +53,19 @@ moving a host backward.
 
 ## Canary checks
 
+For report-only monitoring, `tools/musicbot_observer.py --state DIR canary
+--candidate IMAGE` checks the running container's image and a separately
+built, pinned candidate. It writes both verdicts and reports changes to the
+bot's configured operations channel. The probe containers receive neither the
+bot token nor the audio cache. Keep this check separate from release signing
+and activation. A candidate pass is specific to the WAN that ran it.
+
+The `heartbeat --ssh-config FILE` subcommand pushes health and canary verdicts
+to the `musicbot-observer` SSH host. On the monitoring host, dedicate a key to
+`receive` with `restrict` and a forced, time-limited command. Schedule `check`
+independently to detect missing or stale heartbeats even if the bot host is
+offline. No Discord credential or media is sent with the heartbeat.
+
 `tools/ytdlp_smoke.py` performs four release-gating checks:
 
 | Check | What it proves |

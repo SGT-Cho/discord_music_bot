@@ -14,6 +14,7 @@ import shutil
 import importlib.util
 from collections import deque
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 # Add project root to sys.path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -212,8 +213,43 @@ class YTDLSource(discord.PCMVolumeTransformer):
         return url
     
     @classmethod
+    def _cached_youtube_track(cls, url):
+        try:
+            parts = urlsplit(url)
+            host = parts.hostname
+        except ValueError:
+            return None
+        if parts.scheme not in ("http", "https"):
+            return None
+
+        query = parse_qs(parts.query)
+        video_id = None
+        if host in {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}:
+            if parts.path == "/watch" and len(query.get("v", [])) == 1:
+                video_id = query["v"][0]
+            elif parts.path.startswith("/shorts/") and "list" not in query:
+                video_id = parts.path.removeprefix("/shorts/").rstrip("/")
+        elif host == "youtu.be" and "list" not in query:
+            video_id = parts.path.lstrip("/").rstrip("/")
+        if not video_id or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            return None
+
+        cached = audio_cache_manager.get_track(video_id)
+        if cached is None:
+            return None
+
+        path, data = cached
+        try:
+            audio = FFmpegOptimizer.create_audio_source(path, volume=0.5, source_type="local")
+        except (OSError, discord.ClientException) as error:
+            logger.warning("[Cache] Cannot open %s: %s", video_id, redact_input(error))
+            return None
+        logger.info("[Cache] HIT (before extraction): %s", video_id)
+        return cls(audio, data=data)
+
+    @classmethod
     @measure_performance("youtube_dl_extract")
-    async def from_url(cls, url_or_search, *, loop=None, stream=False, playlist_items_limit=20):
+    async def from_url(cls, url_or_search, *, loop=None, stream=False, playlist_items_limit=20, allow_cache=True):
         loop = loop or asyncio.get_running_loop()
         
         # Normalize YouTube Music URL
@@ -228,6 +264,11 @@ class YTDLSource(discord.PCMVolumeTransformer):
             url_or_search = re.sub(r'[&?]index=[^&]*', '', url_or_search)
             url_or_search = re.sub(r'[&?]start_radio=[^&]*', '', url_or_search)
             logger.info(f"[from_url] 🔧 Stripped playlist params from video URL: {redact_input(original_for_log)} → {redact_input(url_or_search)}")
+
+        if stream and allow_cache:
+            cached_track = cls._cached_youtube_track(url_or_search)
+            if cached_track is not None:
+                return [cached_track]
 
         logger.info(f"🔍 Attempting extraction for URL/search: {redact_input(url_or_search)}")
         data = None
@@ -577,7 +618,7 @@ class YTDLSource(discord.PCMVolumeTransformer):
                 logger.debug(f"[from_url] Creating audio source from final streaming URL: {redact_input(final_stream_url)}")
                 # Check cache
                 single_vid = final_data_for_stream.get('id', '')
-                cached_path = audio_cache_manager.get(single_vid) if single_vid else None
+                cached_path = audio_cache_manager.get(single_vid) if single_vid and allow_cache else None
 
                 if cached_path:
                     logger.info(f"[Cache] HIT: {single_vid} - '{single_title}'")
@@ -590,7 +631,7 @@ class YTDLSource(discord.PCMVolumeTransformer):
                         final_stream_url, volume=0.5, source_type='youtube',
                         http_headers=final_data_for_stream.get('http_headers'),
                     )
-                    if single_vid:
+                    if single_vid and allow_cache:
                         await audio_cache_manager.schedule_cache(
                             single_vid,
                             final_data_for_stream.get("webpage_url", original_webpage_url or ""),
@@ -1351,7 +1392,8 @@ class Music(commands.Cog):
                                         current_track.video_url, 
                                         loop=self.bot.loop, 
                                         stream=True, 
-                                        playlist_items_limit=1
+                                        playlist_items_limit=1,
+                                        allow_cache=False,
                                     )
                                     
                                     if new_tracks and len(new_tracks) > 0:
