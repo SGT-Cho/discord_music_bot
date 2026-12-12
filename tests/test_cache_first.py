@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
@@ -12,7 +12,8 @@ ID = "jNQXAC9IVRw"
 
 
 class PCMSource(discord.AudioSource):
-    pass
+    def read(self):
+        return bytes(3840)
 
 
 @pytest.fixture
@@ -41,6 +42,8 @@ async def test_cached_track_skips_ytdlp(cache, monkeypatch, url):
     assert track.title == "Track"
     assert track.duration == 19
     assert track.video_url == f"https://www.youtube.com/watch?v={ID}"
+    create_audio.assert_not_called()
+    assert len(track.read()) == 3840
     create_audio.assert_called_once_with(cache.get(ID), volume=0.5, source_type="local")
     get_ytdl.assert_not_called()
 
@@ -53,6 +56,55 @@ async def test_legacy_cache_plays_with_invalid_sidecar(cache, monkeypatch):
     [track] = await YTDLSource.from_url(f"https://youtu.be/{ID}", stream=True)
     assert track.video_url.endswith(ID)
     assert track.duration is None
+
+
+@pytest.fixture
+def extractor(monkeypatch):
+    extract = Mock()
+
+    @contextmanager
+    def use_ytdl(*_args):
+        yield Mock(extract_info=extract)
+
+    monkeypatch.setattr(YTDLManager, "get_ytdl", use_ytdl)
+    return extract
+
+
+async def test_queued_track_uses_late_cache_before_first_frame(cache, extractor, monkeypatch):
+    url = f"https://www.youtube.com/watch?v={ID}"
+    extractor.return_value = {"id": ID, "title": "Queued", "url": "https://example.googlevideo.com/media"}
+    create = Mock(return_value=PCMSource())
+    monkeypatch.setattr(FFmpegOptimizer, "create_audio_source", create)
+    monkeypatch.setattr(cache, "schedule_cache", AsyncMock())
+    [track] = await YTDLSource.from_url(url, stream=True)
+    create.assert_not_called()
+    cache._mp3_path(ID).write_bytes(b"finished")
+    assert len(track.read()) == 3840
+    create.assert_called_once_with(cache.get(ID), volume=0.5, source_type="local")
+
+
+async def test_empty_stream_signals_recovery(cache, extractor, monkeypatch):
+    url = f"https://www.youtube.com/watch?v={ID}"
+    extractor.return_value = {"id": ID, "title": "Unavailable", "url": "https://example.googlevideo.com/media"}
+    source = PCMSource()
+    source.read = Mock(return_value=b"")
+    monkeypatch.setattr(FFmpegOptimizer, "create_audio_source", Mock(return_value=source))
+    monkeypatch.setattr(cache, "schedule_cache", AsyncMock())
+    [track] = await YTDLSource.from_url(url, stream=True)
+    with pytest.raises(discord.ClientException, match="FFmpeg"):
+        track.read()
+
+
+async def test_queued_playlist_skips_extraction_for_local_entries(cache, extractor, monkeypatch):
+    cache._mp3_path(ID).write_bytes(b"finished")
+    extractor.side_effect = [{"_type": "playlist", "entries": [{"id": ID, "title": "From playlist"}]}, None]
+    create = Mock(return_value=PCMSource())
+    monkeypatch.setattr(FFmpegOptimizer, "create_audio_source", create)
+    [track] = await YTDLSource.from_url("https://www.youtube.com/playlist?list=PLexample", stream=True)
+    assert track.title == "From playlist"
+    assert extractor.call_count == 1
+    track.cleanup()
+    create.assert_not_called()
 
 
 @pytest.mark.parametrize("url", [

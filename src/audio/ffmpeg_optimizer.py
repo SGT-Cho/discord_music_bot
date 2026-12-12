@@ -1,7 +1,10 @@
 import discord
 import logging
+import os
 import shlex
 from typing import Dict, Any, Optional
+
+from ..utils.redaction import redact_input
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +59,7 @@ class FFmpegOptimizer:
     # Per-source optimization options
     SOURCE_SPECIFIC_OPTIONS = {
         'youtube': {
-            'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5',
+            'before_options': '-rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5',
             'options': '-vn'
         },
         'spotify': {
@@ -131,10 +134,16 @@ class FFmpegOptimizer:
                 options['before_options'] = f"{header_args} {existing_before}".strip()
 
         try:
-            source = discord.FFmpegPCMAudio(source_url, **options)
+            if source_type == 'youtube':
+                # FFmpeg includes the signed input URL in its raw stderr on
+                # HTTP failures. Surface playback errors through read() instead.
+                with open(os.devnull, 'wb') as sink:
+                    source = discord.FFmpegPCMAudio(source_url, stderr=sink, **options)
+            else:
+                source = discord.FFmpegPCMAudio(source_url, **options)
             return discord.PCMVolumeTransformer(source, volume=volume)
         except Exception as e:
-            logger.error(f"Failed to create audio source: {e}")
+            logger.error("Failed to create audio source: %s", redact_input(e))
             raise
 
     @staticmethod
