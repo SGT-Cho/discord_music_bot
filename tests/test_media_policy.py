@@ -11,6 +11,7 @@ from yt_dlp.utils import DownloadError
 
 from music_bot import Music, YTDLSource
 from src.audio.media_stream import MediaStream
+from src.audio.ffmpeg_optimizer import _PipeAudio
 from src.cache.audio_cache import AudioCacheManager
 from src.media_policy import MediaDL, MediaPolicyError, PublicConnection, restricted_session
 from src.sources import SourceResolver, SourceType, URLDetector
@@ -190,6 +191,24 @@ def test_permitted_redirects_reach_only_media_hosts(monkeypatch):
         with session.get(MEDIA, stream=True) as response:
             assert response.status_code == 200
     assert sent == [MEDIA, other]
+
+
+def test_skip_during_http_read_does_not_touch_cleared_process():
+    pipe = Mock()
+    audio = SimpleNamespace(_process=SimpleNamespace(stdin=pipe), BLOCKSIZE=8192)
+    stream = MediaStream(MEDIA)
+
+    def read_while_skipped(size):
+        stream.closed.set()
+        audio._process = None
+        return b"late frame"
+
+    stream.read = read_while_skipped
+    stream.close = Mock(wraps=stream.close)
+    _PipeAudio._pipe_writer(audio, stream)
+    pipe.write.assert_not_called()
+    pipe.close.assert_called_once()
+    stream.close.assert_called_once()
 
 
 def test_mixed_public_and_private_dns_never_connects(monkeypatch):

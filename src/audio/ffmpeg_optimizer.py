@@ -1,6 +1,7 @@
 import discord
 import logging
 import os
+from contextlib import suppress
 from typing import Dict, Any, Optional
 
 from ..utils.redaction import redact_input
@@ -14,10 +15,31 @@ class _PipeAudio(discord.FFmpegPCMAudio):
         self.stream = stream
         super().__init__(stream, pipe=True, **options)
 
-    def cleanup(self):
+    def _pipe_writer(self, source):
+        # discord.py clears its process/pipe attributes on skip, even if a
+        # network read is still pending. Keep the original pipe for this run.
+        pipe = getattr(self._process, "stdin", None)
         try:
-            super().cleanup()
+            while pipe is not None and not source.closed.is_set():
+                chunk = source.read(self.BLOCKSIZE)
+                if not chunk or source.closed.is_set():
+                    break
+                pipe.write(chunk)
+        except (ValueError, OSError) as error:
+            if not source.closed.is_set():
+                logger.warning("FFmpeg input closed (%s)", type(error).__name__)
         finally:
+            if pipe is not None:
+                with suppress(ValueError, OSError):
+                    pipe.close()
+            source.close()
+
+    def cleanup(self):
+        # The writer owns the HTTP response. Closing it from this thread
+        # during a blocking read can race urllib3's response cleanup.
+        self.stream.closed.set()
+        super().cleanup()
+        if not getattr(self, "_pipe_writer_thread", None):
             self.stream.close()
 
 
