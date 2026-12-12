@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 
 BOT = "discord-music-bot"
@@ -168,12 +170,78 @@ def observed_status(data, now):
     return {"health": data["health"], "canary": verdict}
 
 
-def check(root):
+_HEALTH_MESSAGES = {
+    "stale": "mini의 상태 보고가 12분 넘게 끊겼습니다.",
+    "not_seen": "mini의 상태 보고를 받지 못했습니다.",
+    "missing": "mini에서 음악봇 컨테이너를 찾을 수 없습니다.",
+    "unhealthy": "mini의 음악봇 컨테이너가 정상 상태가 아닙니다.",
+    "docker_error": "mini에서 Docker 상태를 확인하지 못했습니다.",
+    "canary_stale": "카나리 검사 결과가 18시간 넘게 갱신되지 않았습니다.",
+    "canary_missing": "카나리 검사 결과를 받지 못했습니다.",
+}
+
+
+def incident(status):
+    if status["health"] != "healthy":
+        return status["health"]
+    # Completed probe results already have a separate notifier on the mini.
+    if status["canary"] == "stale":
+        return "canary_stale"
+    if status["canary"] == "not_run":
+        return "canary_missing"
+    return None
+
+
+def deliver(webhook_file, text, *, silent=False):
+    """Wait for a Discord message receipt. Never log the webhook URL."""
+    try:
+        webhook = Path(webhook_file).read_text().strip()
+        if not webhook.startswith("https://discord.com/api/webhooks/"):
+            raise ValueError("invalid Discord webhook")
+        body = {"content": text, "allowed_mentions": {"parse": []}}
+        if silent:
+            body["flags"] = 4096
+        request = urllib.request.Request(
+            webhook + "?wait=true", data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", "User-Agent": "MusicBotObserver/1.0"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            receipt = json.load(response)
+            if response.status == 200 and isinstance(receipt, dict) and str(receipt.get("id", "")).isdigit():
+                return receipt["id"]
+    except urllib.error.HTTPError as error:
+        print(f"Discord delivery failed (HTTP {error.code})", file=sys.stderr)
+    except (OSError, ValueError) as error:
+        print(f"Discord delivery failed ({type(error).__name__})", file=sys.stderr)
+    return None
+
+
+def check(root, webhook_file=None):
     status = observed_status(load(root / "heartbeat.json"), int(time.time()))
     if status != load(root / "observed.json"):
         level = "INFO" if status == {"health": "healthy", "canary": {"running": "pass", "candidate": "pass"}} else "WARNING"
         print(f"{level} {json.dumps(status)}")
         save(root / "observed.json", status)
+    if webhook_file is None:
+        return 0
+
+    # An observed state is not a delivery receipt. Leave the previous
+    # receipt intact on failure so the next timer invocation retries.
+    receipt = root / "delivered.json"
+    previous = load(receipt).get("incident")
+    problem = incident(status)
+    if previous == problem:
+        return 0
+    if problem:
+        text = f"🔴 음악봇 장애 · Oracle 감시\n{_HEALTH_MESSAGES[problem]}"
+    else:
+        text = "🟢 음악봇 복구 · Oracle 감시\nmini의 상태 보고와 컨테이너 상태가 정상으로 돌아왔습니다."
+    message_id = deliver(webhook_file, text)
+    if not message_id:
+        return 1
+    save(receipt, {"incident": problem, "at": int(time.time()), "message_id": message_id})
+    print("Discord delivery confirmed")
+    return 0
 
 
 def main():
@@ -183,7 +251,7 @@ def main():
     tasks.add_parser("canary").add_argument("--candidate", required=True)
     tasks.add_parser("heartbeat").add_argument("--ssh-config", required=True)
     tasks.add_parser("receive")
-    tasks.add_parser("check")
+    tasks.add_parser("check").add_argument("--webhook-file", type=Path)
     args = parser.parse_args()
     if args.action == "canary":
         return canary(args.state, args.candidate)
@@ -191,7 +259,7 @@ def main():
         return heartbeat(args.state, args.ssh_config)
     if args.action == "receive":
         return receive(args.state)
-    return check(args.state)
+    return check(args.state, args.webhook_file)
 
 
 if __name__ == "__main__":
