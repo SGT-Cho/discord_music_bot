@@ -39,7 +39,7 @@ class SourceResolver:
         
         # Return YouTube URLs as-is
         if source_type == SourceType.YOUTUBE:
-            return [url_or_query]
+            return [source_info["original_url"]]
         
         # Handle Spotify URLs
         elif source_type == SourceType.SPOTIFY:
@@ -47,15 +47,11 @@ class SourceResolver:
         
         # Handle SoundCloud URLs
         elif source_type == SourceType.SOUNDCLOUD:
-            return await self._resolve_soundcloud(url_or_query, loop)
+            return await self._resolve_soundcloud(source_info["original_url"], loop)
         
         # Handle Apple Music URLs
         elif source_type == SourceType.APPLE_MUSIC:
             return await self._resolve_apple_music(source_info, loop)
-        
-        # Return direct URLs as-is
-        elif source_type == SourceType.DIRECT_URL:
-            return [url_or_query]
         
         # Convert search queries to YouTube searches
         elif source_type == SourceType.SEARCH_QUERY:
@@ -63,9 +59,8 @@ class SourceResolver:
         
         # Unknown type
         else:
-            logger.warning(f"Unknown source type for: {redact_input(url_or_query)}")
-            # Fall back to a YouTube search
-            return [f"ytsearch1:{url_or_query}"]
+            logger.warning("Unsupported media source")
+            return []
     
     async def _resolve_spotify(self, source_info: dict, loop) -> List[str]:
         """Convert a Spotify URL to YouTube search queries"""

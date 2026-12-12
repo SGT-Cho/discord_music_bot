@@ -188,4 +188,4 @@ class TestOpsNotifications:
         assert "203.0.113.7" not in description
         # The useful part still survives.
         assert "403" in description
-        assert "googlevideo.com/videoplayback" in description
+        assert "googlevideo.com" not in description

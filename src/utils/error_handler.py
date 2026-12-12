@@ -1,9 +1,9 @@
 import discord
 from discord import app_commands
-import traceback
 import logging
 
 from src.i18n import t
+from .redaction import error_summary, redact_input
 
 logger = logging.getLogger(__name__)
 
@@ -38,11 +38,10 @@ class ErrorHandler:
             )
         
         else:
-            logger.error(f"Unhandled error in command {interaction.command}: {error}")
-            logger.error(traceback.format_exc())
+            logger.error("Command failed (%s): %s", type(error).__name__, redact_input(error))
 
             # Provide a specific message depending on the error type
-            error_type = type(error).__name__
+            error = getattr(error, "original", error)
 
             if isinstance(error, discord.HTTPException):
                 error_str = str(error)
@@ -52,12 +51,9 @@ class ErrorHandler:
                 elif "embed" in error_str.lower():
                     error_message = t("err_embed_format")
                 else:
-                    error_message = t("err_discord_api", status=error.status, text=error.text if hasattr(error, 'text') else t("err_unknown_error"))
+                    error_message = t("err_discord_api", status=error.status)
             else:
-                error_message = t("err_command_failed", error_type=error_type)
-
-            # Detailed log for developers
-            logger.error(f"Error details - Type: {error_type}, Message: {error}")
+                error_message = t("err_command_failed", error_type=error_summary(error))
 
             if interaction.response.is_done():
                 await interaction.followup.send(error_message, ephemeral=True)
@@ -75,5 +71,5 @@ class ErrorHandler:
             return t("err_opus_not_loaded")
 
         else:
-            logger.error(f"Voice error: {error}")
+            logger.error("Voice error: %s", redact_input(error))
             return t("err_voice_generic")

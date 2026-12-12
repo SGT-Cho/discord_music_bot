@@ -17,6 +17,7 @@ Solution:
 """
 
 import yt_dlp as youtube_dl
+from ..media_policy import MediaDL
 import threading
 import logging
 import gc
@@ -77,7 +78,7 @@ class YTDLManager:
 
         try:
             # Create instance
-            ytdl = youtube_dl.YoutubeDL(options)
+            ytdl = MediaDL(options)
 
             with self._stats_lock:
                 self._active_count += 1
