@@ -98,6 +98,50 @@ ytdl_format_options = {
 # Managed by FFmpegOptimizer (default options)
 ffmpeg_options = FFmpegOptimizer.get_optimized_options('youtube')
 
+
+class QueuedAudio(discord.AudioSource):
+    """Open FFmpeg on the voice thread only when the track starts playing."""
+
+    def __init__(self, video_id, stream_url=None, headers=None):
+        self.video_id = video_id
+        self.stream_url = stream_url
+        self.headers = headers
+        self.source = None
+        self.playing_file = False
+        self.closed = False
+
+    def _open(self):
+        path = audio_cache_manager.get(self.video_id) if self.video_id else None
+        if path:
+            self.playing_file = True
+            logger.info("[Playback] Local audio: %s", self.video_id)
+            return FFmpegOptimizer.create_audio_source(path, volume=0.5, source_type="local")
+        if not self.stream_url:
+            raise discord.ClientException("FFmpeg cache file is no longer available")
+        return FFmpegOptimizer.create_audio_source(
+            self.stream_url, volume=0.5, source_type="youtube", http_headers=self.headers,
+        )
+
+    def read(self):
+        if self.closed:
+            return b""
+        first = self.source is None
+        if first:
+            self.source = self._open()
+        data = self.source.read()
+        if not data and first:
+            # An expired URL can terminate FFmpeg before it produces any
+            # frames. The volume wrapper otherwise turns that into normal EOF.
+            raise discord.ClientException("FFmpeg returned no audio frames")
+        return data
+
+    def cleanup(self):
+        self.closed = True
+        if self.source is not None:
+            self.source.cleanup()
+            self.source = None
+
+
 class YTDLSource(discord.PCMVolumeTransformer):
     _playlist_semaphore = asyncio.Semaphore(5)  # limit concurrent playlist item extraction
 
@@ -213,7 +257,7 @@ class YTDLSource(discord.PCMVolumeTransformer):
         return url
     
     @classmethod
-    def _cached_youtube_track(cls, url):
+    def _cached_youtube_track(cls, url, title=None):
         try:
             parts = urlsplit(url)
             host = parts.hostname
@@ -234,18 +278,30 @@ class YTDLSource(discord.PCMVolumeTransformer):
         if not video_id or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
             return None
 
+        return cls._cached_track(video_id, title)
+
+    @classmethod
+    def _cached_track(cls, video_id, title=None):
         cached = audio_cache_manager.get_track(video_id)
         if cached is None:
             return None
 
-        path, data = cached
-        try:
-            audio = FFmpegOptimizer.create_audio_source(path, volume=0.5, source_type="local")
-        except (OSError, discord.ClientException) as error:
-            logger.warning("[Cache] Cannot open %s: %s", video_id, redact_input(error))
-            return None
+        _, data = cached
+        if isinstance(title, str) and title:
+            data.setdefault("title", title)
         logger.info("[Cache] HIT (before extraction): %s", video_id)
-        return cls(audio, data=data)
+        return cls(QueuedAudio(video_id), data=data)
+
+    @classmethod
+    async def _stream_track(cls, data, webpage_url, *, allow_cache=True):
+        video_id = data.get("id") if allow_cache else None
+        if video_id:
+            if audio_cache_manager.is_cached(video_id):
+                logger.info("[Cache] HIT: %s", video_id)
+            else:
+                logger.info("[Cache] MISS: %s", video_id)
+                await audio_cache_manager.schedule_cache(video_id, webpage_url, data)
+        return cls(QueuedAudio(video_id, data["url"], data.get("http_headers")), data=data)
 
     @classmethod
     @measure_performance("youtube_dl_extract")
@@ -289,14 +345,14 @@ class YTDLSource(discord.PCMVolumeTransformer):
             for retry in range(max_retries):
                 try:
                     # Manage the YoutubeDL instance via context manager (prevents TCP connection leaks)
-                    with ytdl_manager.get_ytdl(options) as _ytdl_inst:
-                        def _sync_extract_operation():
+                    def _sync_extract_operation():
+                        with ytdl_manager.get_ytdl(options) as _ytdl_inst:
                             return _ytdl_inst.extract_info(current_url_to_extract, download=not stream)
 
-                        _extracted_data = await asyncio.wait_for(
-                            loop.run_in_executor(None, _sync_extract_operation),
-                            timeout=timeout_val
-                        )
+                    _extracted_data = await asyncio.wait_for(
+                        loop.run_in_executor(None, _sync_extract_operation),
+                        timeout=timeout_val
+                    )
                     break  # exit loop on success
                 except asyncio.TimeoutError:
                     if retry < max_retries - 1:
@@ -493,6 +549,10 @@ class YTDLSource(discord.PCMVolumeTransformer):
                                     logger.info(f"[PlaylistEntry] ✅ Constructed URL from ID: {item_id}")
                             
                             item_title = item_meta.get('title', 'No title')
+                            if stream and allow_cache:
+                                cached = cls._cached_youtube_track(item_url, item_title)
+                                if cached:
+                                    return cached
 
                             # Per-item options
                             item_opts = ytdl_format_options.copy()
@@ -516,29 +576,9 @@ class YTDLSource(discord.PCMVolumeTransformer):
                                     item_data["webpage_url"] = item_url
                                     logger.info(f"[PlaylistItem] ✅ webpage_url preserved: {redact_input(item_url)}")
 
-                                # Check cache
-                                playlist_item_vid = item_data.get('id', '')
-                                cached_path = audio_cache_manager.get(playlist_item_vid) if playlist_item_vid else None
-
-                                if cached_path:
-                                    logger.info(f"[Cache] HIT (playlist): {playlist_item_vid}")
-                                    audio_source = FFmpegOptimizer.create_audio_source(
-                                        cached_path, volume=0.5, source_type='local'
-                                    )
-                                else:
-                                    logger.info(f"[Cache] MISS (playlist): {playlist_item_vid}")
-                                    audio_source = FFmpegOptimizer.create_audio_source(
-                                        item_data["url"], volume=0.5, source_type='youtube',
-                                        http_headers=item_data.get('http_headers'),
-                                    )
-                                    if playlist_item_vid:
-                                        await audio_cache_manager.schedule_cache(
-                                            playlist_item_vid,
-                                            item_data.get("webpage_url", item_url),
-                                            item_data
-                                        )
-
-                                return cls(audio_source, data=item_data)
+                                return await cls._stream_track(
+                                    item_data, item_data.get("webpage_url") or item_url, allow_cache=allow_cache,
+                                )
                             return None
                         except Exception as e:
                             logger.warning(f"Entry {item_index+1} processing failed: {redact_input(e)}")
@@ -616,29 +656,12 @@ class YTDLSource(discord.PCMVolumeTransformer):
                 logger.warning(f"'{single_title}' streaming URL validation failed, trying anyway")
             try:
                 logger.debug(f"[from_url] Creating audio source from final streaming URL: {redact_input(final_stream_url)}")
-                # Check cache
-                single_vid = final_data_for_stream.get('id', '')
-                cached_path = audio_cache_manager.get(single_vid) if single_vid and allow_cache else None
-
-                if cached_path:
-                    logger.info(f"[Cache] HIT: {single_vid} - '{single_title}'")
-                    audio_source = FFmpegOptimizer.create_audio_source(
-                        cached_path, volume=0.5, source_type='local'
-                    )
-                else:
-                    logger.info(f"[Cache] MISS: {single_vid} - '{single_title}'")
-                    audio_source = FFmpegOptimizer.create_audio_source(
-                        final_stream_url, volume=0.5, source_type='youtube',
-                        http_headers=final_data_for_stream.get('http_headers'),
-                    )
-                    if single_vid and allow_cache:
-                        await audio_cache_manager.schedule_cache(
-                            single_vid,
-                            final_data_for_stream.get("webpage_url", original_webpage_url or ""),
-                            final_data_for_stream
-                        )
-
-                processed_tracks.append(cls(audio_source, data=final_data_for_stream))
+                track = await cls._stream_track(
+                    final_data_for_stream,
+                    final_data_for_stream.get("webpage_url") or original_webpage_url or "",
+                    allow_cache=allow_cache,
+                )
+                processed_tracks.append(track)
                 logger.info(f"Single track '{single_title}' processed.")
             except Exception as e_final_source: logger.error(f"Audio source creation failed ('{single_title}'): {redact_input(e_final_source)}"); return []
 
@@ -687,97 +710,75 @@ class YTDLSource(discord.PCMVolumeTransformer):
         return None
 
     @classmethod
-    async def from_mix_url(cls, mix_url, *, loop=None, stream=False, playliststart=1, max_retries=3):
+    async def from_mix_url(cls, mix_url, *, loop=None, stream=False, playliststart=1,
+                           max_retries=3, max_candidates=1, exclude_ids=()):
+        """Read one window of recommendations, resolving only usable entries."""
         loop = loop or asyncio.get_running_loop()
-        logger.info(f"[from_mix_url] Called: {redact_input(mix_url)} (start={playliststart})")
-        mix_tracks = []
+        manager = YTDLManager.get_instance()
 
-        def id_is_playlist_heuristic_static(id_str):
-            if not id_str or not isinstance(id_str, str): return False
-            return id_str.startswith('PL') or id_str.startswith('RD') or \
-                   id_str.startswith('UU') or id_str.startswith('FL') or len(id_str) > 15
+        def extract(url, options):
+            # Keep the extractor alive until the worker is finished, even
+            # when a reset cancels the coroutine waiting for this request.
+            with manager.get_ytdl(options) as ydl:
+                return ydl.extract_info(url, download=False)
 
-        # Retry logic for fetching mix playlist
-        data = None
-        ytdl_manager = YTDLManager.get_instance()
+        mix_options = {
+            **ytdl_format_options, "extract_flat": True, "noplaylist": False,
+            "playliststart": playliststart, "playlistend": playliststart + max_candidates - 1,
+            "socket_timeout": 10,
+        }
         for attempt in range(max_retries):
             try:
-                mix_options = ytdl_format_options.copy()
-                mix_options.update({
-                    'extract_flat': True, 'playliststart': playliststart,
-                    'playlistend': playliststart, 'noplaylist': False
-                })
-                # Manage the YoutubeDL instance via context manager (prevents TCP connection leaks)
-                with ytdl_manager.get_ytdl(mix_options) as ytdl_mix_extract:
-                    data = await loop.run_in_executor(None, lambda: ytdl_mix_extract.extract_info(mix_url, download=False))
-
-                if data and "entries" in data and data["entries"]:
-                    logger.info(f"[from_mix_url] ✅ Got {len(data['entries'])} entries (attempt {attempt+1})")
+                mix = await loop.run_in_executor(None, extract, mix_url, mix_options)
+                entries = (mix or {}).get("entries")
+                if entries:
                     break
-                else:
-                    logger.warning(f"[from_mix_url] ⚠️ Empty entries (attempt {attempt+1}/{max_retries})")
-                    if attempt < max_retries - 1:
-                        await asyncio.sleep(2)  # Wait before retry
-                        continue
-            except Exception as e:
-                logger.error(f"[from_mix_url] ❌ Mix URL error (attempt {attempt+1}/{max_retries}): {type(e).__name__}: {redact_input(e)}")
-                if attempt < max_retries - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return []
-
-        if data and "entries" in data and data["entries"]:
-            entry_meta = data["entries"][0]
-            video_id = entry_meta.get("id")
-            entry_title = entry_meta.get("title", "No title")
-            if not video_id or id_is_playlist_heuristic_static(video_id):
-                logger.error(f"[from_mix_url] ❌ Invalid mix entry ID '{video_id}': {entry_title}")
-                return []
-            standard_video_url = f"https://www.youtube.com/watch?v={video_id}"
-            logger.info(f"[from_mix_url] Extracting details for '{entry_title}': {redact_input(standard_video_url)}")
-            try:
-                single_track_options = ytdl_format_options.copy()
-                single_track_options.update({'extract_flat': False, 'socket_timeout': 10, 'noplaylist': True})
-                # Manage the YoutubeDL instance via context manager (prevents TCP connection leaks)
-                with ytdl_manager.get_ytdl(single_track_options) as ytdl_single_track:
-                    full_info = await loop.run_in_executor(None, lambda: ytdl_single_track.extract_info(standard_video_url, download=False))
-                if full_info and "url" in full_info and isinstance(full_info.get("url"), str) and \
-                   full_info.get("url","").startswith("http") and "googlevideo.com" in full_info["url"]:
-                    # Check cache
-                    mix_vid = full_info.get('id', video_id)
-                    cached_path = audio_cache_manager.get(mix_vid) if mix_vid else None
-
-                    if cached_path:
-                        logger.info(f"[Cache] HIT (mix): {mix_vid} - '{entry_title}'")
-                        audio_source = FFmpegOptimizer.create_audio_source(
-                            cached_path, volume=0.5, source_type='local'
-                        )
-                    else:
-                        logger.info(f"[Cache] MISS (mix): {mix_vid} - '{entry_title}'")
-                        audio_source = FFmpegOptimizer.create_audio_source(
-                            full_info["url"], volume=0.5, source_type='youtube',
-                            http_headers=full_info.get('http_headers'),
-                        )
-                        if mix_vid:
-                            await audio_cache_manager.schedule_cache(
-                                mix_vid, standard_video_url, full_info
-                            )
-
-                    mix_tracks.append(cls(audio_source, data=full_info))
-                    logger.info(f"[from_mix_url] ✅ Mix track added: '{entry_title}'")
-                else:
-                    logger.warning(f"[from_mix_url] ⚠️ No streaming URL for '{entry_title}'")
-            except Exception as e_mix_detail:
-                logger.error(f"[from_mix_url] ❌ Detail extraction failed for '{entry_title}': {type(e_mix_detail).__name__}: {redact_input(e_mix_detail)}")
+            except Exception as error:
+                logger.warning("[Mix] Lookup failed: %s: %s", type(error).__name__, redact_input(error))
+            if attempt + 1 < max_retries:
+                await asyncio.sleep(2)
         else:
-            logger.warning(f"[from_mix_url] ❌ No valid entries found (start={playliststart})")
+            return []
 
-        return mix_tracks
+        seen = set(exclude_ids)
+        for index, entry in enumerate(entries[:max_candidates], start=playliststart):
+            video_id = entry.get("id") if isinstance(entry, dict) else None
+            if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                continue
+            if video_id in seen:
+                logger.info("[Mix] Skipping duplicate %s at index %d", video_id, index)
+                continue
+            seen.add(video_id)
+
+            track = cls._cached_track(video_id, entry.get("title"))
+            if track is None:
+                url = f"https://www.youtube.com/watch?v={video_id}"
+                options = {
+                    **ytdl_format_options, "noplaylist": True, "socket_timeout": 10,
+                    "ignoreerrors": False,
+                }
+                try:
+                    info = await loop.run_in_executor(None, extract, url, options)
+                    if not info or info.get("id") != video_id:
+                        continue
+                    media = urlsplit(info.get("url") or "")
+                    if media.scheme not in ("http", "https") or not (media.hostname or "").endswith(".googlevideo.com"):
+                        continue
+                    track = await cls._stream_track(info, url)
+                except Exception as error:
+                    logger.warning("[Mix] Detail lookup for %s failed: %s: %s",
+                                   video_id, type(error).__name__, redact_input(error))
+                    continue
+
+            track.data["mix_index"] = index
+            return [track]
+        return []
+
 
 class Music(commands.Cog):
     # Settings for avoiding duplicate autoplay tracks
     AUTOPLAY_HISTORY_SIZE = 30  # keep history of last 30 tracks
-    AUTOPLAY_MAX_RETRIES = 5   # max retries on duplicates
+    AUTOPLAY_WINDOW = 5
     STREAM_RECOVERY_MAX_ATTEMPTS = 3  # re-extract attempts before giving up on a track
     AUTOPLAY_REFRESH_INTERVAL = 10  # refresh reference track every 10 tracks
 
@@ -790,8 +791,7 @@ class Music(commands.Cog):
         self.is_playing = {}
         self.nowplaying_message = {}
         self.autoplay = {}
-        self.prefetched_track = {}
-        self.prefetch_lock = asyncio.Lock()
+        self._prefetch_tasks: dict[int, asyncio.Task] = {}
         self.alone_timer_task = {}  # per-guild timer for when the bot is alone
         # Playback history for autoplay duplicate prevention
         self.played_history = {}  # {guild_id: deque([video_id1, video_id2, ...])}
@@ -835,6 +835,8 @@ class Music(commands.Cog):
 
     async def cog_unload(self):
         """Stop cleanup tasks on cog unload"""
+        for guild_id in list(self._prefetch_tasks):
+            self._discard_prefetch(guild_id)
         if self._cleanup_task:
             self._cleanup_task.cancel()
             try:
@@ -947,12 +949,6 @@ class Music(commands.Cog):
             self.played_history[guild_id].append(video_id)
             logger.debug(f"[History Guild {guild_id}] Added: {video_id} (total: {len(self.played_history[guild_id])})")
 
-    def _is_in_history(self, guild_id: int, video_id: str) -> bool:
-        """Check whether a video ID is in the playback history"""
-        if not video_id or guild_id not in self.played_history:
-            return False
-        return video_id in self.played_history[guild_id]
-
     def _should_refresh_reference(self, guild_id: int) -> bool:
         """Check whether the reference track should be refreshed"""
         count = self.autoplay_count.get(guild_id, 0)
@@ -980,7 +976,7 @@ class Music(commands.Cog):
         self.autoplay_index[guild_id] = 2
         self.is_playing[guild_id] = False
         self.autoplay[guild_id] = True
-        self.prefetched_track[guild_id] = None
+        self._discard_prefetch(guild_id)
         # Reset playback history
         self.played_history[guild_id] = deque(maxlen=self.AUTOPLAY_HISTORY_SIZE)
         self.autoplay_count[guild_id] = 0
@@ -1222,7 +1218,9 @@ class Music(commands.Cog):
         await self.nowplaying_message[guild_id].edit(embed=add_embed)
 
         # Set reference track and index for autoplay (always based on the last added track)
-        if all_tracks: self.reference_track[guild_id] = all_tracks[-1]; self.autoplay_index[guild_id] = 2
+        self._discard_prefetch(guild_id)
+        self.reference_track[guild_id] = all_tracks[-1]
+        self.autoplay_index[guild_id] = 2
 
         # Start playback immediately if nothing is playing
         if not self.is_playing.get(guild_id, False) and not voice_client.is_playing() and not voice_client.is_paused():
@@ -1232,86 +1230,35 @@ class Music(commands.Cog):
         
         logger.debug(f"[/play Guild {guild_id}] ====== Command END ======")
 
-    async def prefetch_autoplay_track(self, guild_id):
-        if not self.autoplay.get(guild_id, True) or not self.reference_track.get(guild_id):
-            logger.info(f"[Prefetch Guild {guild_id}] Skipped - autoplay off or no reference track")
-            return
-        if self.prefetch_lock.locked() or self.prefetched_track.get(guild_id) is not None:
-            logger.info(f"[Prefetch Guild {guild_id}] Skipped - locked or already prefetched")
-            return
+    def _discard_prefetch(self, guild_id):
+        task = self._prefetch_tasks.pop(guild_id, None)
+        if task is not None:
+            task.cancel()
 
-        async with self.prefetch_lock:
-            if self.prefetched_track.get(guild_id) is not None: return
-            ref_track = self.reference_track[guild_id]
+    def _start_prefetch(self, guild_id):
+        if guild_id in self._prefetch_tasks:
+            return self._prefetch_tasks[guild_id]
+        video_id = self._get_video_id_from_track(self.reference_track.get(guild_id))
+        if not self.autoplay.get(guild_id) or not video_id:
+            return None
 
-            # Enhanced video ID extraction (uses helper function)
-            video_id = None
+        task = asyncio.create_task(self._select_autoplay(guild_id, video_id))
+        self._prefetch_tasks[guild_id] = task
+        return task
 
-            # Primary: Use track.video_url (already validated in __init__)
-            if ref_track.video_url:
-                video_id = YTDLSource.extract_video_id_from_url(ref_track.video_url)
-                if video_id:
-                    logger.info(f"[Prefetch Guild {guild_id}] ✅ Extracted from video_url: {video_id}")
-
-            # Fallback 1: Try data['id'] with strict validation
-            if not video_id:
-                raw_id = ref_track.data.get('id', '')
-                if raw_id and len(raw_id) == 11 and all(c.isalnum() or c in '-_' for c in raw_id):
-                    video_id = raw_id
-                    logger.info(f"[Prefetch Guild {guild_id}] ✅ Valid ID from data['id']: {video_id}")
-                elif raw_id:
-                    logger.warning(f"[Prefetch Guild {guild_id}] ⚠️ Invalid data['id']: {raw_id[:50]}...")
-
-            # Fallback 2: Try alternative data fields
-            if not video_id:
-                for field in ['display_id', 'video_id', 'watch_id']:
-                    alt_id = ref_track.data.get(field, '')
-                    if alt_id and len(alt_id) == 11 and all(c.isalnum() or c in '-_' for c in alt_id):
-                        video_id = alt_id
-                        logger.info(f"[Prefetch Guild {guild_id}] ✅ Valid ID from data['{field}']: {video_id}")
-                        break
-
-            if not video_id:
-                logger.error(f"[Prefetch Guild {guild_id}] ❌ No valid video ID found in reference track")
-                return
-
-            logger.info(f"[Prefetch Guild {guild_id}] Starting prefetch with video_id: {video_id}")
-
-            mix_url = YTDLSource.get_youtube_mix_link(video_id)
-            idx = self.autoplay_index.get(guild_id, 2)
-
-            # Duplicate prevention: try up to AUTOPLAY_MAX_RETRIES times to find a track not in history
-            for retry in range(self.AUTOPLAY_MAX_RETRIES):
-                try:
-                    current_idx = idx + retry
-                    fetched_list = await YTDLSource.from_mix_url(mix_url, loop=self.bot.loop, stream=True, playliststart=current_idx)
-
-                    if not fetched_list:
-                        logger.warning(f"[Prefetch Guild {guild_id}] ⚠️ Empty result from mix URL (index {current_idx})")
-                        continue
-
-                    fetched_track = fetched_list[0]
-                    fetched_video_id = self._get_video_id_from_track(fetched_track)
-
-                    # Check whether it is in history
-                    if fetched_video_id and self._is_in_history(guild_id, fetched_video_id):
-                        logger.info(f"[Prefetch Guild {guild_id}] 🔁 Duplicate found: {fetched_track.title} (id: {fetched_video_id}), trying next...")
-                        continue  # try next index
-
-                    # Not a duplicate - use it
-                    self.prefetched_track[guild_id] = fetched_track
-                    self.prefetched_track[guild_id].data['autoplay'] = True
-                    # Update index (for the next prefetch)
-                    self.autoplay_index[guild_id] = current_idx + 1
-                    logger.info(f"[Prefetch Guild {guild_id}] ✅ Success: {fetched_track.title} (index {current_idx}, retry {retry})")
-                    return  # done
-
-                except Exception as e:
-                    logger.error(f"[Prefetch Guild {guild_id}] ❌ Error at index {idx + retry}: {type(e).__name__}: {redact_input(e)}")
-
-            # All retries failed
-            logger.warning(f"[Prefetch Guild {guild_id}] ⚠️ All {self.AUTOPLAY_MAX_RETRIES} retries exhausted (duplicates or errors)")
-            self.prefetched_track[guild_id] = None
+    async def _select_autoplay(self, guild_id, video_id):
+        start = self.autoplay_index.get(guild_id, 2)
+        history = set(self.played_history.get(guild_id, ())) | {video_id}
+        # A dynamic mix sometimes returns an entire page of recent songs.
+        # Advance past that page once, with a bounded number of requests.
+        for index in (start, start + self.AUTOPLAY_WINDOW):
+            tracks = await YTDLSource.from_mix_url(
+                YTDLSource.get_youtube_mix_link(video_id), stream=True,
+                playliststart=index, max_candidates=self.AUTOPLAY_WINDOW, exclude_ids=history,
+            )
+            if tracks:
+                return tracks
+        return []
 
     async def handle_voice_disconnect(self, guild_id):
         """Handle automatic reconnection when the voice connection drops"""
@@ -1353,80 +1300,88 @@ class Music(commands.Cog):
             logger.warning(f"[Guild {guild_id}] No suitable voice channel found for reconnection")
             await self.reset_state(guild_id)
     
-    async def play_next_after_song(self, error, guild_id):
-        # Set when the track is given up on, so the fall-through below knows
-        # whether to tell the channel the stream died or simply failed.
-        recovery_outcome = None
-        failed_title = t("track_unknown")
-        if error:
-            logger.error(f"[Guild {guild_id}] Playback error: {error}")
-            failed_track = self.current.get(guild_id)
-            if failed_track is not None:
-                failed_title = getattr(failed_track, "title", failed_title)
+    def _play_voice(self, guild, track):
+        """Schedule completion on the bot loop, bound to this playback only."""
+        voice = guild.voice_client
+        loop = asyncio.get_running_loop()
+        guild_id = guild.id
 
-            # Attempt recovery on stream errors
-            error_str = str(error).lower()
-            if any(keyword in error_str for keyword in ['ffmpeg', 'stream', 'broken pipe', 'connection', '403', '404']):
-                guild = self.bot.get_guild(guild_id)
-                voice_client = guild.voice_client if guild else None
-                current_track = self.current.get(guild_id)
-                
-                if voice_client and current_track:
-                    logger.info(f"[Guild {guild_id}] Stream error detected, attempting recovery...")
-                    
-                    # Limit recovery attempts
-                    if not hasattr(current_track, '_recovery_attempts'):
-                        current_track._recovery_attempts = 0
-                    
-                    if current_track._recovery_attempts < self.STREAM_RECOVERY_MAX_ATTEMPTS:
-                        current_track._recovery_attempts += 1
-                        
-                        try:
-                            # Try re-extracting the URL
-                            if current_track.video_url:
-                                logger.info(f"[Recovery] Attempting to re-extract URL for: {current_track.title}")
-                                
-                                # Re-extract for YouTube URLs
-                                if 'youtube.com' in current_track.video_url or 'youtu.be' in current_track.video_url:
-                                    new_tracks = await YTDLSource.from_url(
-                                        current_track.video_url, 
-                                        loop=self.bot.loop, 
-                                        stream=True, 
-                                        playlist_items_limit=1,
-                                        allow_cache=False,
-                                    )
-                                    
-                                    if new_tracks and len(new_tracks) > 0:
-                                        new_track = new_tracks[0]
-                                        new_track._recovery_attempts = current_track._recovery_attempts
-                                        self.current[guild_id] = new_track
-                                        
-                                        # Reset bitrate
-                                        optimal_bitrate = bitrate_manager.get_optimal_bitrate(
-                                            guild, 
-                                            voice_client.channel if voice_client else None
-                                        )
-                                        self.current[guild_id].data['bitrate'] = optimal_bitrate
-                                        
-                                        # Start playback
-                                        voice_client.play(
-                                            self.current[guild_id],
-                                            after=lambda e: asyncio.run_coroutine_threadsafe(self.play_next_after_song(e, guild_id), self.bot.loop)
-                                        )
-                                        
-                                        logger.info(f"[Guild {guild_id}] Stream recovery successful (attempt {current_track._recovery_attempts})")
-                                        return
-                        except Exception as recovery_error:
-                            logger.error(f"[Guild {guild_id}] Recovery failed: {recovery_error}")
-                            await self.notifier.notify_ops_exception(
-                                kind="recovery_failed",
-                                title=t("notify_ops_playback_title"),
-                                context=t("notify_ops_playback_body", guild_id=guild_id, title=failed_title),
-                                error=recovery_error,
-                            )
-                    else:
-                        logger.warning(f"[Guild {guild_id}] Max recovery attempts reached for: {current_track.title}")
-                        recovery_outcome = "exhausted"
+        def finished(error):
+            if loop.is_closed():
+                return
+            future = asyncio.run_coroutine_threadsafe(
+                self.play_next_after_song(error, guild_id, expected=track, voice=voice), loop,
+            )
+            future.add_done_callback(self._check_completion)
+
+        bitrate = max(16, bitrate_manager.get_optimal_bitrate(guild, voice.channel))
+        track.data["bitrate"] = bitrate
+        voice.play(track, after=finished, bitrate=bitrate)
+        self.current[guild_id] = track
+        self.is_playing[guild_id] = True
+        logger.info("[Guild %s] Now playing: %s at %dkbps", guild_id, redact_input(track.title), bitrate)
+
+    @staticmethod
+    def _check_completion(future):
+        if not future.cancelled() and (error := future.exception()) is not None:
+            logger.error("[Playback] Completion failed: %s", redact_input(error))
+
+    async def _recover_track(self, track):
+        # A download can finish while the stream is trying to open. Never
+        # replay a failed local file in a loop.
+        video_id = self._get_video_id_from_track(track)
+        if not video_id:
+            return None
+        if not getattr(track.original, "playing_file", False):
+            cached = YTDLSource._cached_track(video_id, track.title)
+            if cached:
+                return cached
+
+        tracks = await YTDLSource.from_url(
+            track.video_url, loop=self.bot.loop, stream=True, playlist_items_limit=1, allow_cache=False,
+        )
+        return tracks[0] if tracks else None
+
+    async def play_next_after_song(self, error, guild_id, *, expected=None, voice=None):
+        current = self.current.get(guild_id)
+        guild = self.bot.get_guild(guild_id)
+        if not current or (expected is not None and current is not expected):
+            return
+        if voice is not None and (not guild or guild.voice_client is not voice):
+            return
+        voice = guild.voice_client if guild else None
+        if getattr(current, "_skip_requested", False):
+            error = None
+        recovery_outcome = None
+        failed_title = current.title
+        if error:
+            logger.error("[Guild %s] Playback error: %s", guild_id, redact_input(error))
+            recoverable = any(term in str(error).lower() for term in (
+                "ffmpeg", "stream", "broken pipe", "connection", "403", "404",
+            ))
+            if recoverable and voice and voice.is_connected():
+                attempts = getattr(current, "_recovery_attempts", 0)
+                if attempts >= self.STREAM_RECOVERY_MAX_ATTEMPTS:
+                    recovery_outcome = "exhausted"
+                else:
+                    try:
+                        replacement = await self._recover_track(current)
+                        if self.current.get(guild_id) is not current or guild.voice_client is not voice:
+                            return
+                        if replacement and voice.is_connected():
+                            replacement._recovery_attempts = attempts + 1
+                            replacement.volume = current.volume
+                            replacement.data["autoplay"] = current.data.get("autoplay", False)
+                            self._play_voice(guild, replacement)
+                            return
+                    except Exception as recovery_error:
+                        logger.error("[Guild %s] Recovery failed: %s", guild_id, redact_input(recovery_error))
+                        await self.notifier.notify_ops_exception(
+                            kind="recovery_failed",
+                            title=t("notify_ops_playback_title"),
+                            context=t("notify_ops_playback_body", guild_id=guild_id, title=failed_title),
+                            error=recovery_error,
+                        )
 
         if error:
             # The track is being abandoned: every path that could have saved it
@@ -1445,6 +1400,8 @@ class Music(commands.Cog):
         else:
             self._consecutive_failures[guild_id] = 0
 
+        if self.current.get(guild_id) is not current:
+            return
         logger.info(f"[AfterSong Guild {guild_id}] Song finished, checking voice connection...")
 
         # Check voice connection state and attempt reconnect
@@ -1490,82 +1447,32 @@ class Music(commands.Cog):
             next_track_to_play = await self.queue[guild_id].get()
             is_autoplay_track = next_track_to_play.data.get('autoplay', False) # marked when enqueued
         elif self.autoplay.get(guild_id, True): # queue empty and autoplay enabled
-            logger.info(f"[PlayNext Guild {guild_id}] 🔄 Attempting autoplay...")
-            if self.prefetched_track.get(guild_id):
-                next_track_to_play = self.prefetched_track.pop(guild_id)
-                is_autoplay_track = True # already marked
-                logger.info(f"[PlayNext Guild {guild_id}] ✅ Using prefetched track: {next_track_to_play.title}")
-            elif self.reference_track.get(guild_id):
-                logger.info(f"[PlayNext Guild {guild_id}] 🎵 Fetching autoplay track from Mix URL...")
-                ref_track = self.reference_track[guild_id]
-                logger.info(f"[PlayNext Guild {guild_id}] Reference track URL: {redact_input(ref_track.video_url)}")
+            task = self._start_prefetch(guild_id)
+            if task is not None:
+                try:
+                    candidates = await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if task.cancelled():
+                        return
+                    raise
+                except Exception as error:
+                    logger.warning("[Mix] Prefetch failed: %s", redact_input(error))
+                    candidates = []
+                # A manual track, stop, or autoplay toggle can supersede the
+                # request while the player is waiting on the network.
+                if self._prefetch_tasks.get(guild_id) is not task:
+                    return
+                self._prefetch_tasks.pop(guild_id)
+                if candidates:
+                    next_track_to_play = candidates[0]
+                    next_track_to_play.data["autoplay"] = True
+                    is_autoplay_track = True
+                    self.autoplay_index[guild_id] = next_track_to_play.data["mix_index"] + 1
 
-                # Extract video ID from various sources with validation (uses helper function)
-                video_id = None
-
-                # Primary: Use track.video_url (already validated in __init__)
-                if ref_track.video_url:
-                    video_id = YTDLSource.extract_video_id_from_url(ref_track.video_url)
-                    if video_id:
-                        logger.info(f"[PlayNext Guild {guild_id}] ✅ Extracted from video_url: {video_id}")
-
-                # Fallback 1: Try data['id'] with strict validation
-                if not video_id:
-                    raw_id = ref_track.data.get('id', '')
-                    if raw_id and len(raw_id) == 11 and all(c.isalnum() or c in '-_' for c in raw_id):
-                        video_id = raw_id
-                        logger.info(f"[PlayNext Guild {guild_id}] ✅ Valid ID from data['id']: {video_id}")
-                    elif raw_id:
-                        logger.warning(f"[PlayNext Guild {guild_id}] ⚠️ Invalid data['id']: {raw_id[:50]}...")
-
-                # Fallback 2: Try alternative data fields
-                if not video_id:
-                    for field in ['display_id', 'video_id', 'watch_id']:
-                        alt_id = ref_track.data.get(field, '')
-                        if alt_id and len(alt_id) == 11 and all(c.isalnum() or c in '-_' for c in alt_id):
-                            video_id = alt_id
-                            logger.info(f"[PlayNext Guild {guild_id}] ✅ Valid ID from data['{field}']: {video_id}")
-                            break
-
-                # Final validation and proceed
-                if video_id and len(video_id) == 11:
-                    logger.info(f"[PlayNext Guild {guild_id}] ✅ Final validated video ID: {video_id}")
-                    mix_url = YTDLSource.get_youtube_mix_link(video_id)
-                    current_autoplay_idx = self.autoplay_index.get(guild_id, 2)
-                    logger.info(f"[PlayNext Guild {guild_id}] Mix URL: {redact_input(mix_url)}, Index: {current_autoplay_idx}")
-
-                    # Duplicate prevention: try up to AUTOPLAY_MAX_RETRIES times
-                    for retry in range(self.AUTOPLAY_MAX_RETRIES):
-                        try:
-                            fetch_idx = current_autoplay_idx + retry
-                            fetched_list = await YTDLSource.from_mix_url(mix_url, loop=self.bot.loop, stream=True, playliststart=fetch_idx)
-                            if fetched_list:
-                                fetched_track = fetched_list[0]
-                                fetched_video_id = self._get_video_id_from_track(fetched_track)
-
-                                # Check whether it is in history
-                                if fetched_video_id and self._is_in_history(guild_id, fetched_video_id):
-                                    logger.info(f"[PlayNext Guild {guild_id}] 🔁 Duplicate found: {fetched_track.title}, trying next...")
-                                    continue  # try next index
-
-                                next_track_to_play = fetched_track
-                                next_track_to_play.data['autoplay'] = True
-                                is_autoplay_track = True
-                                self.autoplay_index[guild_id] = fetch_idx + 1  # update to next index
-                                logger.info(f"[PlayNext Guild {guild_id}] ✅ Autoplay track fetched: {next_track_to_play.title} (index {fetch_idx}, retry {retry})")
-                                break  # success
-                            else:
-                                logger.warning(f"[PlayNext Guild {guild_id}] ⚠️ Mix URL returned empty list at index {fetch_idx}")
-                        except Exception as e:
-                            logger.error(f"[PlayNext Guild {guild_id}] ❌ Autoplay error at index {fetch_idx}: {type(e).__name__}: {redact_input(e)}")
-                    else:
-                        logger.warning(f"[PlayNext Guild {guild_id}] ⚠️ All autoplay retries exhausted")
-                else:
-                    logger.warning(f"[PlayNext Guild {guild_id}] ⚠️ Could not extract valid video ID (got: {video_id if video_id else 'None'})")
-        
         if next_track_to_play:
-            self.current[guild_id] = next_track_to_play
-            self.is_playing[guild_id] = True
+            if guild.voice_client is not voice_client or not voice_client.is_connected():
+                return
+            self._play_voice(guild, next_track_to_play)
 
             # Add to playback history (duplicate prevention)
             track_video_id = self._get_video_id_from_track(next_track_to_play)
@@ -1576,7 +1483,7 @@ class Music(commands.Cog):
                 self.reference_track[guild_id] = next_track_to_play # new autoplay reference
                 logger.info(f"[PlayNext Guild {guild_id}] 🎯 Set new reference track: {next_track_to_play.title}, URL: {redact_input(next_track_to_play.video_url)}")
                 self.autoplay_index[guild_id] = 2 # reset index
-                self.prefetched_track[guild_id] = None # invalidate previous prefetch
+                self._discard_prefetch(guild_id)
                 self.autoplay_count[guild_id] = 0  # reset autoplay count
             else: # playing an autoplay track (prefetched or direct)
                 # Increment autoplay count
@@ -1587,19 +1494,13 @@ class Music(commands.Cog):
                 if self._should_refresh_reference(guild_id):
                     self.reference_track[guild_id] = next_track_to_play  # current track becomes the new reference
                     self.autoplay_index[guild_id] = 2  # reset index
-                    self.prefetched_track[guild_id] = None  # invalidate prefetch
+                    self._discard_prefetch(guild_id)
                     logger.info(f"[PlayNext Guild {guild_id}] 🔄 Reference track refreshed after {autoplay_count} autoplay tracks: {next_track_to_play.title}")
 
-            # Determine and apply bitrate
-            optimal_bitrate = bitrate_manager.get_optimal_bitrate(guild, voice_client.channel if voice_client else None)
-
-            # Store bitrate info on the current track
-            self.current[guild_id].data['bitrate'] = optimal_bitrate
-            
-            logger.info(f"[Guild {guild_id}] Now playing: {self.current[guild_id].title} {'(autoplay)' if is_autoplay_track else ''} at {optimal_bitrate}kbps")
-            voice_client.play(self.current[guild_id], after=lambda e: asyncio.run_coroutine_threadsafe(self.play_next_after_song(e, guild_id), self.bot.loop))
             await self.update_nowplaying_ui(guild)
-            
+            if self.current.get(guild_id) is not next_track_to_play:
+                return
+
             # Start voice connection monitoring (cancel any previous task)
             if guild_id in self._voice_monitor_tasks:
                 self._voice_monitor_tasks[guild_id].cancel()
@@ -1608,8 +1509,8 @@ class Music(commands.Cog):
             )
             
             # Prefetch the next autoplay track (attempted whenever autoplay is enabled, regardless of the current track's origin)
-            if self.autoplay.get(guild_id, True) and self.reference_track.get(guild_id):
-                 asyncio.create_task(self.prefetch_autoplay_track(guild_id))
+            if self.queue[guild_id].empty():
+                self._start_prefetch(guild_id)
         else:
             logger.warning(f"[PlayNext Guild {guild_id}] ❌ No track to play (queue empty, autoplay failed or disabled)")
             self.current[guild_id] = None; self.is_playing[guild_id] = False
@@ -1784,7 +1685,11 @@ class Music(commands.Cog):
         voice_client = interaction.guild.voice_client
         if voice_client and (voice_client.is_playing() or voice_client.is_paused()):
             current_title = self.current.get(guild_id).title if self.current.get(guild_id) else t("track_current")
+            current = self.current.get(guild_id)
             await interaction.followup.send(embed=discord.Embed(description=t("skip_announce", user=interaction.user.mention, title=current_title), color=discord.Color.light_grey()))
+            if current is None or self.current.get(guild_id) is not current:
+                return
+            current._skip_requested = True
             voice_client.stop() # the after callback (play_next_after_song) runs automatically
         else:
             # use followup after defer
@@ -1933,7 +1838,10 @@ class Music(commands.Cog):
         guild_id = interaction.guild.id; state_lower = state.lower() # renamed variable
         msg = ""
         if state_lower == "on": self.autoplay[guild_id] = True; msg = t("autoplay_enabled")
-        elif state_lower == "off": self.autoplay[guild_id] = False; self.prefetched_track[guild_id] = None; msg = t("autoplay_disabled")
+        elif state_lower == "off":
+            self.autoplay[guild_id] = False
+            self._discard_prefetch(guild_id)
+            msg = t("autoplay_disabled")
         else: msg = t("autoplay_usage"); await interaction.followup.send(msg, ephemeral=True); return
         
         await interaction.followup.send(msg, ephemeral=True)
