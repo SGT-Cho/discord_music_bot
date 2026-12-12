@@ -4,6 +4,8 @@ import logging
 from typing import Optional, List, Dict
 import os
 
+from ..media_policy import restricted_session
+
 logger = logging.getLogger(__name__)
 
 class SpotifyResolver:
@@ -16,11 +18,13 @@ class SpotifyResolver:
         
         if self.client_id and self.client_secret:
             try:
+                session = restricted_session("spotify")
                 auth_manager = SpotifyClientCredentials(
                     client_id=self.client_id,
-                    client_secret=self.client_secret
+                    client_secret=self.client_secret,
+                    requests_session=session,
                 )
-                self.sp = spotipy.Spotify(auth_manager=auth_manager)
+                self.sp = spotipy.Spotify(auth_manager=auth_manager, requests_session=session)
                 logger.info("Spotify client initialized successfully")
             except Exception as e:
                 logger.error(f"Failed to initialize Spotify client: {e}")

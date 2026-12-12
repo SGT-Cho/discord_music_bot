@@ -25,6 +25,7 @@ from src.utils.connection_monitor import ConnectionMonitor, get_connection_monit
 from src.audio import FFmpegOptimizer, stream_recovery, bitrate_manager
 from src.sources import source_resolver, SourceType, URLDetector
 from src.cache import audio_cache_manager
+from src.media_policy import MediaPolicyError, check_url, is_stream_url
 from src.queue_store import QueueSnapshot, QueueStore, SavedTrack, TrackQueue
 from src.i18n import t
 
@@ -74,7 +75,7 @@ bot = commands.Bot(command_prefix="/", description=t("bot_description"), intents
 youtube_dl.utils.bug_reports_message = lambda *args, **kwargs: ''
 
 ytdl_format_options = {
-    'format': 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best',  # prefer better formats
+    'format': 'bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]/best[protocol=https]',
     'outtmpl': '%(extractor)s-%(id)s-%(title)s.%(ext)s',
     'restrictfilenames': True,
     'noplaylist': False,  # enable playlist processing
@@ -171,92 +172,17 @@ class YTDLSource(discord.PCMVolumeTransformer):
             logger.warning(f"Track title too long ({len(self.title)} chars), truncating: {self.title[:50]}...")
             self.title = self.title[:197] + "..."
 
-        # Set video_url: extract the actual YouTube video ID
-        video_id = data.get('id', '')
-        webpage_url = data.get("webpage_url", "")
-
-        # Debug: log raw data (extended)
-        logger.info(f"[YTDLSource] Creating track: {self.title}")
-        logger.info(f"[YTDLSource] - data['id']: {data.get('id', 'None')}")
-        logger.info(f"[YTDLSource] - data['display_id']: {data.get('display_id', 'None')}")
-        logger.info(f"[YTDLSource] - data['webpage_url']: {redact_input(webpage_url)}")
-        logger.info(f"[YTDLSource] - data.keys(): {list(data.keys())}")  # print all available keys
-        logger.info(f"[YTDLSource] - data.get('original_url'): {redact_input(data.get('original_url'))}")
-        logger.info(f"[YTDLSource] - data.get('url'): {redact_input(data.get('url'))}")
-
-        # Filter invalid IDs and probe fallback fields
-        if not video_id or 'videoplayback' in video_id or '?' in video_id or len(video_id) > 15:
-            logger.warning(f"[YTDLSource] Invalid video_id from data['id']: {video_id}, trying alternatives...")
-            # Try fallback fields
-            video_id = (
-                data.get('display_id') or
-                data.get('video_id') or
-                data.get('watch_id') or
-                ''
-            )
-            logger.info(f"[YTDLSource] - Alternative ID attempt: {video_id}")
-
-        # Try extracting video ID from webpage_url
-        if not video_id or 'videoplayback' in video_id or '?' in video_id:
-            if "watch?v=" in webpage_url:
-                extracted_id = webpage_url.split("watch?v=")[-1].split("&")[0]
-                if extracted_id and len(extracted_id) == 11:
-                    video_id = extracted_id
-                    logger.info(f"[YTDLSource] - Extracted ID from webpage_url: {video_id}")
-            elif "youtu.be/" in webpage_url:
-                extracted_id = webpage_url.split("youtu.be/")[-1].split("?")[0]
-                if extracted_id and len(extracted_id) == 11:
-                    video_id = extracted_id
-                    logger.info(f"[YTDLSource] - Extracted ID from youtu.be URL: {video_id}")
-
-        # Try extracting directly from the URL field (last resort)
-        if not video_id or 'videoplayback' in video_id or '?' in video_id:
-            url_field = data.get("url", "")
-            if "youtube.com" in url_field and "watch?v=" in url_field:
-                extracted_id = url_field.split("watch?v=")[-1].split("&")[0]
-                if extracted_id and len(extracted_id) == 11:
-                    video_id = extracted_id
-                    logger.info(f"[YTDLSource] - Extracted ID from data['url']: {video_id}")
-
-        # Validate video ID (11 chars, alphanumeric plus -_)
-        if video_id and len(video_id) == 11 and all(c.isalnum() or c in '-_' for c in video_id):
-            self.video_url = f"https://www.youtube.com/watch?v={video_id}"
-            logger.info(f"[YTDLSource] ✅ Valid video ID: {video_id}")
-        else:
-            # Fall back to webpage_url if invalid
-            if webpage_url and "youtube.com" in webpage_url and "googlevideo" not in webpage_url:
-                self.video_url = webpage_url
-                logger.warning(f"[YTDLSource] ⚠️ Invalid video ID '{video_id}', using webpage_url")
-            else:
-                self.video_url = "https://www.youtube.com/"
-                logger.error(f"[YTDLSource] ❌ No valid URL found! ID: {video_id}, webpage_url: {redact_input(webpage_url)}")
-
-        logger.info(f"[YTDLSource] - Final video_url: {redact_input(self.video_url)}")
-
-        self.thumbnail = data.get("thumbnail", "https://i.imgur.com/Tt6jwFk.png")
+        video_id = next((
+            data.get(key) for key in ("id", "display_id", "video_id", "watch_id")
+            if isinstance(data.get(key), str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", data[key])
+        ), None)
+        if not video_id:
+            video_id = self.extract_video_id_from_url(data.get("webpage_url"))
+        self.video_url = f"https://www.youtube.com/watch?v={video_id}" if video_id else None
+        self.thumbnail = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg" if video_id else None
         self.duration = data.get("duration")
         self.uploader = data.get("uploader")
 
-    @classmethod
-    def _normalize_youtube_url(cls, url: str) -> str:
-        """Convert a YouTube Music URL to a regular YouTube URL"""
-        if 'music.youtube.com' in url:
-            # Convert YouTube Music URL to regular YouTube URL
-            url = url.replace('music.youtube.com', 'www.youtube.com')
-            # Normalize to watch?v= format
-            if '/watch/' in url:
-                url = url.replace('/watch/', '/watch?v=')
-            # Handle playlists
-            if '&list=' in url or '?list=' in url:
-                # Extract playlist ID
-                playlist_match = re.search(r'list=([A-Za-z0-9_-]+)', url)
-                if playlist_match:
-                    playlist_id = playlist_match.group(1)
-                    # Convert to playlist-only URL
-                    if 'watch?v=' not in url:
-                        url = f'https://www.youtube.com/playlist?list={playlist_id}'
-        return url
-    
     @classmethod
     def _cached_youtube_track(cls, url, title=None):
         try:
@@ -295,6 +221,9 @@ class YTDLSource(discord.PCMVolumeTransformer):
 
     @classmethod
     async def _stream_track(cls, data, webpage_url, *, allow_cache=True):
+        check_url(data.get("url"), "stream")
+        if not isinstance(data.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", data["id"]):
+            raise MediaPolicyError()
         video_id = data.get("id") if allow_cache else None
         if video_id:
             if audio_cache_manager.is_cached(video_id):
@@ -309,18 +238,16 @@ class YTDLSource(discord.PCMVolumeTransformer):
     async def from_url(cls, url_or_search, *, loop=None, stream=False, playlist_items_limit=20, allow_cache=True):
         loop = loop or asyncio.get_running_loop()
         
-        # Normalize YouTube Music URL
-        url_or_search = cls._normalize_youtube_url(url_or_search)
-
-        # Strip &list= params from watch?v= URLs (user wants a specific video)
-        # playlist?list= URLs are left unchanged (explicit playlist request)
-        lower_check = url_or_search.lower()
-        if "watch?v=" in lower_check and ("&list=" in lower_check or "?list=" in lower_check):
-            original_for_log = url_or_search
-            url_or_search = re.sub(r'[&?]list=[^&]*', '', url_or_search)
-            url_or_search = re.sub(r'[&?]index=[^&]*', '', url_or_search)
-            url_or_search = re.sub(r'[&?]start_radio=[^&]*', '', url_or_search)
-            logger.info(f"[from_url] 🔧 Stripped playlist params from video URL: {redact_input(original_for_log)} → {redact_input(url_or_search)}")
+        if not isinstance(url_or_search, str):
+            return []
+        query = url_or_search.removeprefix("ytsearch1:").strip()
+        source = URLDetector.get_source_info(query)
+        if source["source_type"] == SourceType.SEARCH_QUERY:
+            url_or_search = "ytsearch1:" + query
+        elif source["source_type"] == SourceType.YOUTUBE:
+            url_or_search = source["original_url"]
+        else:
+            return []
 
         if stream and allow_cache:
             cached_track = cls._cached_youtube_track(url_or_search)
@@ -409,17 +336,6 @@ class YTDLSource(discord.PCMVolumeTransformer):
         is_direct_playlist_url = ("playlist?list=" in lower_url) or \
                                  ("/playlist/" in lower_url)
 
-        # Detect YouTube Mix URLs and route to the dedicated handler (dynamic playlists whose list= starts with RD)
-        if "list=rd" in lower_url and "watch?v=" in lower_url:
-            logger.info(f"🎵 [from_url] YouTube Mix URL detected → routing to from_mix_url()")
-            video_id = cls.extract_video_id_from_url(url_or_search)
-            if video_id:
-                logger.info(f"✅ [from_url] Extracted video ID from Mix: {video_id}")
-                mix_url = cls.get_youtube_mix_link(video_id)
-                return await cls.from_mix_url(mix_url, loop=loop, stream=stream, playliststart=1)
-            else:
-                logger.warning(f"⚠️ [from_url] Failed to extract video ID from Mix URL, falling back to regular extraction")
-
         # Detect search queries (ytsearch, ytsearch1:, etc.) - video ID required for autoplay
         is_search_query = url_or_search.lower().startswith('ytsearch')
 
@@ -480,7 +396,9 @@ class YTDLSource(discord.PCMVolumeTransformer):
                 current_playlist_id_for_refetch = data.get('id') 
                 if current_playlist_id_for_refetch and id_is_playlist_heuristic(current_playlist_id_for_refetch):
                     logger.debug(f"[from_url] Playlist '{playlist_title}' (ID: {current_playlist_id_for_refetch}) has no 'entries'. Attempting full re-extraction (extract_flat=False).")
-                    playlist_url_to_refetch_full_entries = current_playlist_id_for_refetch 
+                    if not re.fullmatch(r"[a-zA-Z0-9_-]{2,128}", current_playlist_id_for_refetch):
+                        return []
+                    playlist_url_to_refetch_full_entries = f"https://www.youtube.com/playlist?list={current_playlist_id_for_refetch}"
                     entries_full_options = ytdl_format_options.copy()
                     entries_full_options.update({'extract_flat': False, 'noplaylist': False})
                     logger.debug(f"[from_url] Using this URL(ID) for full re-extraction of '{playlist_title}': {playlist_url_to_refetch_full_entries}")
@@ -518,45 +436,13 @@ class YTDLSource(discord.PCMVolumeTransformer):
                         logger.debug(f"[from_url] Skipping invalid playlist entry {i+1}.")
                         continue
                     
-                    # Entries carrying a usable URL go straight through. The rest
-                    # are checked by ID so that playlist-shaped entries are
-                    # dropped here; process_playlist_item below rebuilds the URL
-                    # from the entry itself, so nothing needs to be kept.
-                    if not (entry_meta.get('url') and entry_meta['url'].startswith('http')):
-                        video_id_from_entry = entry_meta.get("id")
-                        entry_title_from_meta = entry_meta.get("title", "No title")
-                        if not video_id_from_entry or id_is_playlist_heuristic(video_id_from_entry):
-                            logger.debug(f"[from_url] Playlist entry '{entry_title_from_meta}' ID '{video_id_from_entry}' is not a valid video ID. Skipping.")
-                            continue
-                    # Create async task
                     async def process_playlist_item(item_meta, item_index):
                         try:
-                            if not item_meta or not isinstance(item_meta, dict):
+                            # Never relay a playlist's arbitrary media URL to an extractor.
+                            item_id = item_meta.get("id")
+                            if not isinstance(item_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", item_id):
                                 return None
-                            
-                            # Get URL: if it is a googlevideo URL, build a YouTube URL from the ID
-                            item_url_from_meta = item_meta.get('url', '')
-                            if item_url_from_meta and item_url_from_meta.startswith('http') and \
-                               'googlevideo' not in item_url_from_meta and 'videoplayback' not in item_url_from_meta:
-                                item_url = item_url_from_meta
-                                logger.info(f"[PlaylistEntry] ✅ Using meta URL: {redact_input(item_url)}")
-                            else:
-                                # Build a YouTube URL from the ID when the URL is missing or googlevideo
-                                item_id = item_meta.get('id')
-                                # If the ID is also videoplayback, try extracting from webpage_url
-                                if not item_id or 'videoplayback' in item_id or id_is_playlist_heuristic(item_id):
-                                    # Use webpage_url if present and a valid YouTube URL
-                                    item_webpage = item_meta.get('webpage_url', '')
-                                    if item_webpage and 'youtube.com/watch?v=' in item_webpage:
-                                        item_url = item_webpage
-                                        logger.info(f"[PlaylistEntry] ✅ Using webpage_url from entry: {redact_input(item_url)}")
-                                    else:
-                                        logger.warning(f"[PlaylistEntry] ❌ No valid URL/ID for entry: {item_meta.get('title', 'Unknown')}")
-                                        return None
-                                else:
-                                    item_url = f"https://www.youtube.com/watch?v={item_id}"
-                                    logger.info(f"[PlaylistEntry] ✅ Constructed URL from ID: {item_id}")
-                            
+                            item_url = f"https://www.youtube.com/watch?v={item_id}"
                             item_title = item_meta.get('title', 'No title')
                             if stream and allow_cache:
                                 cached = cls._cached_youtube_track(item_url, item_title)
@@ -579,15 +465,8 @@ class YTDLSource(discord.PCMVolumeTransformer):
                                 item_url
                             )
 
-                            if item_data and "url" in item_data and item_data["url"]:
-                                # ✅ Preserve original webpage_url: overwrite with the real YouTube URL if it is a googlevideo URL
-                                if item_url and (not item_data.get("webpage_url") or "googlevideo" in item_data.get("webpage_url", "")):
-                                    item_data["webpage_url"] = item_url
-                                    logger.info(f"[PlaylistItem] ✅ webpage_url preserved: {redact_input(item_url)}")
-
-                                return await cls._stream_track(
-                                    item_data, item_data.get("webpage_url") or item_url, allow_cache=allow_cache,
-                                )
+                            if item_data and item_data.get("id") == item_id and is_stream_url(item_data.get("url")):
+                                return await cls._stream_track(item_data, item_url, allow_cache=allow_cache)
                             return None
                         except Exception as e:
                             logger.warning(f"Entry {item_index+1} processing failed: {redact_input(e)}")
@@ -618,56 +497,29 @@ class YTDLSource(discord.PCMVolumeTransformer):
                 return []
             logger.debug(f"[from_url] Starting single-track processing: '{single_title}' (ID: {single_video_id})")
             if target_data_for_single.get("requires_premium", False): logger.warning(f"'{single_title}' is a premium-only video."); return []
-            has_valid_stream_url = False
-            current_stream_url = target_data_for_single.get("url")
-            if current_stream_url and isinstance(current_stream_url, str) and current_stream_url.startswith("http") and \
-               ("googlevideo.com" in current_stream_url or 
-                "youtube.com" in current_stream_url or 
-                any(current_stream_url.endswith(ext) for ext in (".mp4", ".webm", ".m4a", ".m3u8", ".opus"))):
-                logger.debug(f"[from_url] '{single_title}' initial data already has a valid streaming URL.")
-                has_valid_stream_url = True
-            final_data_for_stream = target_data_for_single
-            # Preserve original webpage_url (for autoplay)
-            original_webpage_url = target_data_for_single.get("webpage_url") or f"https://www.youtube.com/watch?v={single_video_id}" if single_video_id else None
-
-            if not has_valid_stream_url:
-                logger.debug(f"[from_url] '{single_title}' has no streaming URL; re-extraction needed.")
-                if not single_video_id: logger.error(f"'{single_title}' has no video ID required for re-extraction."); return []
-                standard_video_url_for_reextract = f"https://www.youtube.com/watch?v={single_video_id}"
-                logger.debug(f"[from_url] Re-extracting single-track details via standard URL: {redact_input(standard_video_url_for_reextract)}")
-                re_extract_options = ytdl_format_options.copy()
-                re_extract_options.update({'extract_flat': False, 'socket_timeout': 15, 'noplaylist': True})
-                re_extracted_data = await _run_ytdl_extract_with_timeout(
-                    re_extract_options, TIMEOUT_INDIVIDUAL_ITEM_DETAIL,
-                    "single-track detail re-extraction", standard_video_url_for_reextract
-                )
-                if re_extracted_data and re_extracted_data.get("url") and isinstance(re_extracted_data.get("url"), str) and \
-                   re_extracted_data.get("url","").startswith("http") and "googlevideo.com" in re_extracted_data["url"]:
-                    final_data_for_stream = re_extracted_data
-                    # ✅ Restore original webpage_url (for building autoplay Mix URLs)
-                    if original_webpage_url and not final_data_for_stream.get("webpage_url"):
-                        final_data_for_stream["webpage_url"] = original_webpage_url
-                        logger.info(f"'{single_title}' re-extraction succeeded, streaming URL acquired. webpage_url preserved: {redact_input(original_webpage_url)}")
-                    else:
-                        logger.info(f"'{single_title}' re-extraction succeeded, streaming URL acquired.")
-                else: logger.error(f"'{single_title}' re-extraction failed. Data was present: {re_extracted_data is not None}"); return []
-            final_stream_url = final_data_for_stream.get("url")
-            if not final_stream_url or not isinstance(final_stream_url, str) or not final_stream_url.startswith("http"):
-                logger.warning(f"'{single_title}' final streaming URL is invalid")
+            if not isinstance(single_video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", single_video_id):
                 return []
-
-            # Improved URL validation
-            valid_domains = ['googlevideo.com', 'youtube.com', 'ytimg.com', 'ggpht.com']
-            valid_extensions = ['.mp4', '.webm', '.m4a', '.m3u8', '.opus', '.ogg', '.mp3']
-            
-            if not any(domain in final_stream_url for domain in valid_domains) and \
-               not any(final_stream_url.endswith(ext) for ext in valid_extensions):
-                logger.warning(f"'{single_title}' streaming URL validation failed, trying anyway")
+            original_webpage_url = f"https://www.youtube.com/watch?v={single_video_id}"
+            final_data_for_stream = target_data_for_single
+            if not is_stream_url(target_data_for_single.get("url")):
+                if target_data_for_single.get("url") and URLDetector.detect_source(
+                    target_data_for_single["url"]
+                ) != (SourceType.YOUTUBE, single_video_id):
+                    return []
+                final_data_for_stream = await _run_ytdl_extract_with_timeout(
+                    {**ytdl_format_options, "socket_timeout": 15, "noplaylist": True},
+                    TIMEOUT_INDIVIDUAL_ITEM_DETAIL, "single-track detail re-extraction", original_webpage_url,
+                )
+                if not final_data_for_stream or final_data_for_stream.get("id") != single_video_id:
+                    return []
+            final_stream_url = final_data_for_stream.get("url")
+            if not is_stream_url(final_stream_url):
+                return []
             try:
                 logger.debug(f"[from_url] Creating audio source from final streaming URL: {redact_input(final_stream_url)}")
                 track = await cls._stream_track(
                     final_data_for_stream,
-                    final_data_for_stream.get("webpage_url") or original_webpage_url or "",
+                    original_webpage_url,
                     allow_cache=allow_cache,
                 )
                 processed_tracks.append(track)
@@ -683,45 +535,21 @@ class YTDLSource(discord.PCMVolumeTransformer):
 
     @staticmethod
     def extract_video_id_from_url(url: str):
-        """
-        Extract clean 11-character video ID from any YouTube URL format.
-        Returns None if URL is invalid or contains videoplayback/googlevideo.
-
-        Supported formats:
-        - https://www.youtube.com/watch?v=VIDEO_ID
-        - https://youtu.be/VIDEO_ID
-        - https://www.youtube.com/shorts/VIDEO_ID
-        - https://music.youtube.com/watch?v=VIDEO_ID
-        """
-        if not url or not isinstance(url, str):
+        if not isinstance(url, str):
             return None
-
-        # Skip videoplayback and googlevideo URLs (not valid video IDs)
-        if 'videoplayback' in url or 'googlevideo' in url:
-            return None
-
-        video_id = None
-
-        # Pattern 1: watch?v=VIDEO_ID
-        if "watch?v=" in url:
-            video_id = url.split("watch?v=")[-1].split("&")[0]
-        # Pattern 2: youtu.be/VIDEO_ID
-        elif "youtu.be/" in url:
-            video_id = url.split("youtu.be/")[-1].split("?")[0]
-        # Pattern 3: shorts/VIDEO_ID
-        elif "shorts/" in url:
-            video_id = url.split("shorts/")[-1].split("?")[0]
-
-        # Validate: must be exactly 11 characters, alphanumeric + '-' + '_'
-        if video_id and len(video_id) == 11 and all(c.isalnum() or c in '-_' for c in video_id):
-            return video_id
-
+        info = URLDetector.get_source_info(url)
+        if info["source_type"] == SourceType.YOUTUBE and info["content_type"] == "video":
+            return info["id"]
         return None
 
     @classmethod
     async def from_mix_url(cls, mix_url, *, loop=None, stream=False, playliststart=1,
                            max_retries=3, max_candidates=1, exclude_ids=()):
         """Read one window of recommendations, resolving only usable entries."""
+        seed = cls.extract_video_id_from_url(mix_url)
+        if not seed:
+            return []
+        mix_url = cls.get_youtube_mix_link(seed)
         loop = loop or asyncio.get_running_loop()
         manager = YTDLManager.get_instance()
 
@@ -770,8 +598,7 @@ class YTDLSource(discord.PCMVolumeTransformer):
                     info = await loop.run_in_executor(None, extract, url, options)
                     if not info or info.get("id") != video_id:
                         continue
-                    media = urlsplit(info.get("url") or "")
-                    if media.scheme not in ("http", "https") or not (media.hostname or "").endswith(".googlevideo.com"):
+                    if not is_stream_url(info.get("url")):
                         continue
                     track = await cls._stream_track(info, url)
                 except Exception as error:
@@ -1172,8 +999,8 @@ class Music(commands.Cog):
                 await channel.connect()
                 await self.initialize_guild(interaction.guild.id)
             except Exception as e:
-                logger.error(f"Voice channel connection failed: {e}")
-                await interaction.edit_original_response(content=t("join_connect_failed_channel", channel=channel.name, error=e), embed=None, view=None)
+                logger.error("Voice channel connection failed: %s", redact_input(e))
+                await interaction.edit_original_response(content=t("join_connect_failed_channel"), embed=None, view=None)
                 return False
         return True
 
@@ -1190,12 +1017,18 @@ class Music(commands.Cog):
             else: msg = t("join_already_connected")
         else:
             try: await channel.connect(); await self.initialize_guild(interaction.guild.id); msg = t("join_connected", channel=channel.name)
-            except Exception as e: msg = t("join_failed", error=e)
+            except Exception as e:
+                logger.warning("Voice join failed: %s", redact_input(e))
+                msg = t("join_failed")
         await interaction.followup.send(msg, ephemeral=True)
 
     @app_commands.command(name="play", description=t("play_desc"))
     @app_commands.describe(url_or_search=t("play_describe_url"))
     async def play(self, interaction: discord.Interaction, url_or_search: str):
+        source_info = URLDetector.get_source_info(url_or_search)
+        if source_info["source_type"] == SourceType.UNKNOWN:
+            await interaction.response.send_message(t("play_source_blocked"), ephemeral=True)
+            return
         guild_id = interaction.guild.id
         logger.debug(f"[/play Guild {guild_id}] ====== Command START with: {redact_input(url_or_search)} ======")
         await self.initialize_guild(guild_id)
@@ -1218,16 +1051,14 @@ class Music(commands.Cog):
             try: await self.nowplaying_message[guild_id].delete(); del self.nowplaying_message[guild_id]
             except (discord.NotFound, discord.Forbidden, discord.HTTPException): pass
         
-        loading_embed = discord.Embed(title=t("play_loading_title"), description=t("play_loading_desc", query=url_or_search), color=discord.Color.gold())
+        loading_embed = discord.Embed(title=t("play_loading_title"), description=t("play_loading_desc"), color=discord.Color.gold())
         try:
             # Always use followup.send after defer. wait=True guarantees a message object is returned
             self.nowplaying_message[guild_id] = await interaction.followup.send(embed=loading_embed, wait=True)
         except Exception as e:
             logger.error(f"[/play Guild {guild_id}] Failed to send 'Loading...' embed: {e}"); return
 
-        # Normalize YouTube Music URL first
-        normalized_url = YTDLSource._normalize_youtube_url(url_or_search)
-        logger.info(f"[/play Guild {guild_id}] Original: {redact_input(url_or_search)} → Normalized: {redact_input(normalized_url)}")
+        normalized_url = source_info["original_url"]
 
         # Multi-source support: resolve the URL to YouTube
         resolved_urls = await source_resolver.resolve_to_youtube(normalized_url, loop=self.bot.loop)
@@ -1236,15 +1067,14 @@ class Music(commands.Cog):
         if not resolved_urls:
             error_embed = discord.Embed(
                 title=t("play_resolve_failed_title"),
-                description=t("play_resolve_failed_desc", query=url_or_search),
+                description=t("play_resolve_failed_desc"),
                 color=discord.Color.red()
             )
             await self.nowplaying_message[guild_id].edit(embed=error_embed)
             return
         
         # Update the loading message (with multi-source info)
-        source_info = t("play_processing_multi", query=url_or_search, count=len(resolved_urls))
-        loading_embed.description = source_info
+        loading_embed.description = t("play_processing_multi", count=len(resolved_urls))
         await self.nowplaying_message[guild_id].edit(embed=loading_embed)
         
         all_tracks = []
@@ -1262,7 +1092,7 @@ class Music(commands.Cog):
         if not all_tracks:
             error_embed = discord.Embed(
                 title=t("play_failed_title"),
-                description=t("play_failed_desc", query=url_or_search),
+                description=t("play_failed_desc"),
                 color=discord.Color.red()
             )
             await self.nowplaying_message[guild_id].edit(embed=error_embed)
@@ -2040,7 +1870,7 @@ async def on_command_error(ctx, error):
         logger.debug(f"Unknown command: {command_name}")
     else:
         # Log other errors
-        logger.error(f"Command error: {error}")
+        logger.error("Command error: %s", redact_input(error))
 
 @bot.event
 async def on_guild_join(guild: discord.Guild):

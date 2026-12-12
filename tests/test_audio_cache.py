@@ -54,7 +54,7 @@ def downloads(monkeypatch):
             target.write_bytes(outcome)
             return 0
 
-    monkeypatch.setattr("src.cache.audio_cache.yt_dlp.YoutubeDL", Downloads)
+    monkeypatch.setattr("src.cache.audio_cache.MediaDL", Downloads)
     return Downloads
 
 

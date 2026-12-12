@@ -22,7 +22,7 @@ from typing import Optional
 
 import discord
 
-from .redaction import redact_input
+from .redaction import discord_text, error_summary, redact_input
 from ..i18n import t
 
 logger = logging.getLogger(__name__)
@@ -133,7 +133,7 @@ class Notifier:
             message = f"{message}\n{t('notify_suppressed_suffix', count=suppressed)}"
 
         try:
-            await channel.send(embed=discord.Embed(description=message, color=color))
+            await channel.send(embed=discord.Embed(description=discord_text(message), color=color))
             return True
         except discord.Forbidden:
             logger.warning(
@@ -141,7 +141,7 @@ class Notifier:
                 f"#{getattr(channel, 'name', 'unknown')}"
             )
         except discord.HTTPException as e:
-            logger.warning(f"[Notify Guild {guild_id}] Failed to send '{kind}': {e}")
+            logger.warning("[Notify] Failed to send %s: %s", kind, redact_input(e))
         return False
 
     async def notify_ops(
@@ -172,12 +172,12 @@ class Notifier:
         if suppressed:
             message = f"{message}\n{t('notify_suppressed_suffix', count=suppressed)}"
 
-        embed = discord.Embed(title=title, description=message, color=color)
+        embed = discord.Embed(title=discord_text(title), description=discord_text(message), color=color)
         try:
             await channel.send(embed=embed)
             return True
         except (discord.Forbidden, discord.HTTPException) as e:
-            logger.warning(f"Failed to send ops notification '{kind}': {e}")
+            logger.warning("Failed to send ops notification %s: %s", kind, redact_input(e))
         return False
 
     async def notify_ops_exception(
@@ -188,7 +188,7 @@ class Notifier:
         Exception text routinely carries signed stream URLs, so it goes
         through the same redaction the logs use.
         """
-        detail = f"{type(error).__name__}: {redact_input(error, limit=1400)}"
+        detail = error_summary(error)
         return await self.notify_ops(
             kind=kind,
             title=title,

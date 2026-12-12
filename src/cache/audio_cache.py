@@ -13,6 +13,7 @@ from typing import Optional
 import yt_dlp
 
 from .search import SearchEntry, normalized
+from ..media_policy import MediaDL
 from ..utils.redaction import redact_input
 from ..i18n import t
 
@@ -93,8 +94,10 @@ class AudioCacheManager:
 
     def is_cached(self, video_id: str) -> bool:
         """Check that the cached MP3 file exists and is larger than 0 bytes"""
+        if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id):
+            return False
         try:
-            info = self._mp3_path(video_id).stat()
+            info = self._mp3_path(video_id).lstat()
         except OSError:
             return False
         return stat.S_ISREG(info.st_mode) and info.st_size > 0
@@ -195,6 +198,11 @@ class AudioCacheManager:
         return await asyncio.shield(self._start_download(video_id, webpage_url, metadata))
 
     async def _download(self, video_id, webpage_url, metadata) -> bool:
+        if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id):
+            return False
+        # The cache accepts only YouTube video IDs and never follows a
+        # webpage_url supplied by an extractor or playlist.
+        webpage_url = f"https://www.youtube.com/watch?v={video_id}"
         if self.is_cached(video_id):
             return True
         tmp_path = self._tmp_path(video_id)
@@ -205,7 +213,7 @@ class AudioCacheManager:
             self._cleanup_temp_files(video_id)
 
             ydl_opts = {
-                'format': 'bestaudio/best',
+                'format': 'bestaudio[protocol=https]/best[protocol=https]',
                 'outtmpl': str(tmp_path).replace('.mp3', '.%(ext)s'),
                 'restrictfilenames': True,
                 'noplaylist': True,
@@ -218,6 +226,7 @@ class AudioCacheManager:
                 'source_address': '0.0.0.0',
                 'socket_timeout': 30,
                 'retries': 3,
+                'postprocessor_args': {'ffmpeg_i': ['-protocol_whitelist', 'file']},
                 'postprocessors': [{
                     'key': 'FFmpegExtractAudio',
                     'preferredcodec': 'mp3',
@@ -228,7 +237,7 @@ class AudioCacheManager:
             loop = asyncio.get_running_loop()
 
             def _download():
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                with MediaDL(ydl_opts) as ydl:
                     status = ydl.download([webpage_url])
                     if status:
                         raise yt_dlp.utils.DownloadError(f"Downloader exited with status {status}")

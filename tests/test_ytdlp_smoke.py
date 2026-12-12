@@ -91,7 +91,7 @@ def test_read_stream_rejects_an_early_eof(monkeypatch):
         def read1(self, _size):
             return b""
 
-    monkeypatch.setattr(smoke.urllib.request, "urlopen", lambda *_args, **_kwargs: Response())
+    monkeypatch.setattr(smoke, "open_stream", lambda *_args, **_kwargs: Response())
 
     with pytest.raises(AssertionError, match="stream ended early"):
         smoke.read_stream({"url": "https://example.invalid/media"}, 128, 5)

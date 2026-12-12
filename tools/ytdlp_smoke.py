@@ -32,11 +32,13 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
+import requests
 import yt_dlp
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.media_policy import MediaDL, open_stream
 
 # "Me at the zoo" — the oldest video on the platform, and the least likely to
 # disappear. Used only to prove extraction works at all.
@@ -116,7 +118,7 @@ CANDIDATE_UNAVAILABLE_MARKERS = (
 )
 
 BASE_OPTS = {
-    "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+    "format": "bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]/best[protocol=https]",
     "quiet": True,
     "no_warnings": True,
     "noplaylist": True,
@@ -158,7 +160,7 @@ def extract(video_id, extra_opts=None):
     opts = dict(BASE_OPTS)
     if extra_opts:
         opts.update(extra_opts)
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    with MediaDL(opts) as ydl:
         return ydl.extract_info(watch_url(video_id), download=False)
 
 
@@ -248,25 +250,17 @@ def extract_search(query, limit):
     """Return flat search results, cheapest possible extraction."""
     opts = dict(BASE_OPTS)
     opts.update({"extract_flat": True, "noplaylist": False})
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    with MediaDL(opts) as ydl:
         result = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
     return [e for e in (result.get("entries") or []) if e and e.get("id")]
 
 
 def read_stream(info, target_bytes, deadline_seconds):
     """Read *target_bytes* from an extracted media URL with yt-dlp headers."""
-    stream_url = info["url"]
-
-    # The googlevideo CDN only answers with 200 when the request carries the
-    # same headers (notably User-Agent) as the client yt-dlp used.
-    request = urllib.request.Request(stream_url)
-    for header, value in (info.get("http_headers") or {}).items():
-        request.add_header(header, value)
-
     read = 0
     started = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with open_stream(info, timeout=60) as response:
             # HTTPResponse.read(n) may wait to fill all n bytes while a CDN
             # trickles data, preventing the wall-clock deadline from being
             # checked. read1() performs at most one buffered/socket read.
@@ -281,11 +275,12 @@ def read_stream(info, target_bytes, deadline_seconds):
                 if not chunk:
                     break
                 read += len(chunk)
-    except urllib.error.HTTPError as e:
-        if e.code == 429 or 500 <= e.code <= 599 or is_environment_failure(e):
-            raise CanaryMisconfigured(f"stream probe was rate-limited: {e}") from e
+    except requests.HTTPError as e:
+        code = e.response.status_code
+        if code == 429 or 500 <= code <= 599:
+            raise CanaryMisconfigured(f"stream probe was rate-limited: HTTP {code}") from e
         raise AssertionError(
-            f"stream read failed with HTTP {e.code} after {read:,} bytes "
+            f"stream read failed with HTTP {code} after {read:,} bytes "
             f"({read / 1024 / 1024:.1f} MB)"
         ) from e
     except OSError as e:
@@ -335,28 +330,18 @@ def check_ffmpeg_decode():
         raise CanaryMisconfigured("ffmpeg is not installed")
 
     info = extract(BASIC_VIDEO_ID)
-    stream_url = info.get("url")
-    headers = info.get("http_headers") or {}
-
-    command = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
-    user_agent = headers.get("User-Agent")
-    if user_agent:
-        command += ["-user_agent", user_agent]
-    others = "".join(
-        f"{k}: {v}\r\n" for k, v in headers.items() if k.lower() != "user-agent" and v
-    )
-    if others:
-        command += ["-headers", others]
-    command += ["-i", stream_url, "-t", "3", "-f", "null", "-"]
-
+    with open_stream(info, timeout=30) as stream:
+        sample = stream.read(512 * 1024)
+    command = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe,fd",
+        "-i", "pipe:0", "-t", "3", "-vn", "-ar", "48000", "-ac", "2", "-f", "s16le", "pipe:1",
+    ]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(command, input=sample, capture_output=True, timeout=120)
     except subprocess.TimeoutExpired as error:
         raise CanaryMisconfigured("ffmpeg decode exceeded 120s") from error
-    if result.returncode != 0:
-        raise AssertionError(
-            f"ffmpeg failed to decode the stream: {result.stderr.strip()[:500]}"
-        )
+    if result.returncode != 0 or len(result.stdout) < 3 * 48000 * 4:
+        raise AssertionError("ffmpeg could not decode 3s from the guarded stream")
 
     log("      ok — ffmpeg decoded 3s of audio")
 
@@ -371,8 +356,9 @@ def check_full_download():
         target = Path(workdir) / "smoke.%(ext)s"
         opts = dict(BASE_OPTS)
         opts.update({
-            "format": "bestaudio/best",
+            "format": "bestaudio[protocol=https]/best[protocol=https]",
             "outtmpl": str(target),
+            "postprocessor_args": {"ffmpeg_i": ["-protocol_whitelist", "file"]},
             "postprocessors": [{
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": "mp3",
@@ -380,7 +366,7 @@ def check_full_download():
             }],
         })
 
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with MediaDL(opts) as ydl:
             ydl.download([watch_url(BASIC_VIDEO_ID)])
 
         produced = list(Path(workdir).glob("smoke.mp3"))
@@ -394,6 +380,7 @@ def check_full_download():
             probe = subprocess.run(
                 [
                     "ffprobe",
+                    "-protocol_whitelist", "file",
                     "-v",
                     "error",
                     "-select_streams",
