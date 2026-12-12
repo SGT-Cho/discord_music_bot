@@ -105,9 +105,35 @@ def test_ytdlp_uses_only_checked_transport(monkeypatch):
             ydl.urlopen(FOREIGN)
         with pytest.raises(DownloadError):
             ydl.dl("unused", {"url": MEDIA, "protocol": "m3u8_native"})
-        with pytest.raises(DownloadError):
-            ydl.dl("unused", {"url": MEDIA, "protocol": "https", "section_end": 3})
+        for field in ("section_start", "section_end"):
+            with pytest.raises(DownloadError):
+                ydl.dl("unused", {"url": MEDIA, "protocol": "https", field: 3})
     assert sent == [WATCH]
+
+
+def test_redirect_to_permitted_host_rechecks_resolved_address(monkeypatch):
+    initial = requests.Response()
+    initial.status_code = 302
+    initial.headers["Location"] = "https://second.googlevideo.com/next"
+    initial.url = MEDIA
+    initial.raw = io.BytesIO(b"")
+    send = requests.adapters.HTTPAdapter.send
+
+    def first_response(adapter, request, **kwargs):
+        if request.url == MEDIA:
+            initial.request = request
+            return initial
+        return send(adapter, request, **kwargs)
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", first_response)
+    dns = Mock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.0.1", 443))])
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    sock = Mock()
+    monkeypatch.setattr(socket, "socket", sock)
+    with restricted_session("stream") as session, pytest.raises(MediaPolicyError):
+        session.get(MEDIA)
+    assert dns.call_args.args[0] == "second.googlevideo.com"
+    sock.assert_not_called()
 
 
 def test_stream_rejects_downgrade_and_does_not_retry_denial(monkeypatch):

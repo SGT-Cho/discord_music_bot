@@ -189,6 +189,7 @@ class MediaDL(yt_dlp.YoutubeDL):
         # External or manifest downloaders can follow redirects independently.
         if (info.get("protocol") != "https" or not is_stream_url(info.get("url"))
                 or info.get("requested_formats") or info.get("fragments")
+                or info.get("section_start") is not None or info.get("section_end") is not None
                 or get_suitable_downloader(info.copy(), self.params, to_stdout=name == "-") is not HttpFD):
             raise yt_dlp.utils.DownloadError("Unsupported audio transport")
         return super().dl(name, info, subtitle=subtitle, test=test)
