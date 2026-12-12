@@ -53,7 +53,8 @@ def is_stream_url(url):
         return False
 
 
-def check_url(url, purpose):
+def check_url(url, purpose) -> str:
+    """Validate a destination and return the scope for its next redirect."""
     if not isinstance(url, str) or "\\" in url or re.search(r"[\x00-\x20\x7f]", url):
         raise MediaPolicyError()
     try:
@@ -64,11 +65,13 @@ def check_url(url, purpose):
     except ValueError:
         raise MediaPolicyError() from None
     if purpose == "spotify" and host in {"api.spotify.com", "accounts.spotify.com"}:
-        return
+        return purpose
     if purpose == "metadata" and host in _METADATA:
-        return
+        return purpose
     if purpose in {"metadata", "stream"} and host.endswith(".googlevideo.com"):
-        return
+        # yt-dlp uses one session for extraction and cache downloads. A media
+        # transfer must not redirect back into the broader metadata allowlist.
+        return "stream"
     raise MediaPolicyError()
 
 
@@ -116,7 +119,7 @@ class MediaAdapter(requests.adapters.HTTPAdapter):
         self.poolmanager.pool_classes_by_scheme = {"https": PublicPool}
 
     def send(self, request, **kwargs):
-        check_url(request.url, self.purpose)
+        redirect_scope = check_url(request.url, self.purpose)
         request.headers.pop("Host", None)
         response = super().send(request, **{**kwargs, "proxies": {}, "verify": True})
         if response.is_redirect:
@@ -124,7 +127,7 @@ class MediaAdapter(requests.adapters.HTTPAdapter):
                 location = response.headers["Location"]
                 if "\\" in location or re.search(r"[\x00-\x1f\x7f]", location):
                     raise MediaPolicyError()
-                check_url(urljoin(request.url, location), self.purpose)
+                check_url(urljoin(request.url, location), redirect_scope)
             except ValueError:
                 response.close()
                 raise MediaPolicyError() from None

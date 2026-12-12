@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import requests
+from urllib3.response import HTTPResponse
 from yt_dlp.networking.exceptions import RequestError
 from yt_dlp.utils import DownloadError
 
@@ -76,7 +77,7 @@ def fake_network(monkeypatch, locations):
         response = requests.Response()
         response.request = request
         response.url = request.url
-        response.raw = io.BytesIO(b"payload")
+        response.raw = HTTPResponse(body=io.BytesIO(b"payload"), preload_content=False)
         response.status_code, target = locations.pop(0)
         if target:
             response.headers["location"] = target
@@ -110,6 +111,27 @@ def test_ytdlp_uses_only_checked_transport(monkeypatch):
             with pytest.raises(DownloadError):
                 ydl.dl("unused", {"url": MEDIA, "protocol": "https", field: 3})
     assert sent == [WATCH]
+
+
+@pytest.mark.parametrize("location", [WATCH, "https://soundcloud.com/artist/song", FOREIGN])
+def test_ytdlp_download_redirects_stay_on_media_hosts(monkeypatch, tmp_path, location):
+    next_media = "https://second.googlevideo.com/next"
+    sent = fake_network(monkeypatch, [(302, next_media), (307, location), (200, None)])
+    with MediaDL({"quiet": True, "retries": 0, "noprogress": True}) as ydl:
+        with pytest.raises((DownloadError, RequestError)):
+            ydl.dl(str(tmp_path / "audio.m4a"), {"url": MEDIA, "protocol": "https", "ext": "m4a"})
+    assert sent == [MEDIA, next_media]
+    assert not list(tmp_path.iterdir())
+
+
+def test_ytdlp_download_can_redirect_between_media_hosts(monkeypatch, tmp_path):
+    next_media = "https://second.googlevideo.com/next"
+    sent = fake_network(monkeypatch, [(302, next_media), (200, None)])
+    target = tmp_path / "audio.m4a"
+    with MediaDL({"quiet": True, "retries": 0, "noprogress": True}) as ydl:
+        ydl.dl(str(target), {"url": MEDIA, "protocol": "https", "ext": "m4a"})
+    assert sent == [MEDIA, next_media]
+    assert target.read_bytes() == b"payload"
 
 
 def test_redirect_to_permitted_host_rechecks_resolved_address(monkeypatch):

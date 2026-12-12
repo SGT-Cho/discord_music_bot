@@ -7,8 +7,8 @@ whether the cause is upstream.
 
 It exercises the paths the bot actually uses, because they fail independently:
 
-1. **Stream read** — resolve a stream URL and read a small amount over plain
-   HTTP with the headers yt-dlp supplies. This catches URL/header failures
+1. **Stream read** — resolve a stream URL and read a small amount over
+   validated HTTPS with yt-dlp's headers. This catches URL/header failures
    without making a healthy, throttled CDN path hold the release gate open for
    more than ten minutes.
 

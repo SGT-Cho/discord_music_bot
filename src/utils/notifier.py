@@ -183,14 +183,10 @@ class Notifier:
     async def notify_ops_exception(
         self, *, kind: str, title: str, context: str, error: BaseException
     ) -> bool:
-        """Report an exception to the ops channel with the message redacted.
-
-        Exception text routinely carries signed stream URLs, so it goes
-        through the same redaction the logs use.
-        """
+        """Send only a controlled error category or HTTP status to Discord."""
         detail = error_summary(error)
         return await self.notify_ops(
             kind=kind,
             title=title,
-            message=f"{context}\n```\n{detail[:1500]}\n```",
+            message=f"{context}\n```\n{detail}\n```",
         )
