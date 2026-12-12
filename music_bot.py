@@ -12,7 +12,7 @@ import re
 import sys
 import shutil
 import importlib.util
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,7 +23,7 @@ from src.utils.notifier import Notifier
 from src.utils.ytdl_manager import YTDLManager, managed_ytdl
 from src.utils.connection_monitor import ConnectionMonitor, get_connection_monitor
 from src.audio import FFmpegOptimizer, stream_recovery, bitrate_manager
-from src.sources import source_resolver, SourceType
+from src.sources import source_resolver, SourceType, URLDetector
 from src.cache import audio_cache_manager
 from src.i18n import t
 
@@ -325,6 +325,14 @@ class YTDLSource(discord.PCMVolumeTransformer):
             cached_track = cls._cached_youtube_track(url_or_search)
             if cached_track is not None:
                 return [cached_track]
+            if url_or_search.startswith("ytsearch1:"):
+                query = url_or_search.removeprefix("ytsearch1:").strip()
+                matches = await audio_cache_manager.search(query, exact=True, limit=2)
+                if len(matches) == 1:
+                    result = cls._cached_track(matches[0].video_id)
+                    if result is not None:
+                        logger.info("[Search] Matched cached track %s", matches[0].video_id)
+                        return [result]
 
         logger.info(f"🔍 Attempting extraction for URL/search: {redact_input(url_or_search)}")
         data = None
@@ -815,6 +823,8 @@ class Music(commands.Cog):
         self._consecutive_failures: dict[int, int] = {}
     
     async def cog_load(self):
+        count = await audio_cache_manager.prepare_search()
+        logger.info("[Search] Indexed %d cached tracks", count)
         for guild in self.bot.guilds:
             await self.reset_state(guild.id)
 
@@ -1229,6 +1239,23 @@ class Music(commands.Cog):
             await self.update_nowplaying_ui(interaction.guild) # pass the guild object
         
         logger.debug(f"[/play Guild {guild_id}] ====== Command END ======")
+
+    @play.autocomplete("url_or_search")
+    async def suggest_cached_tracks(self, interaction: discord.Interaction, current: str):
+        kind, _ = URLDetector.detect_source(current)
+        if kind != SourceType.SEARCH_QUERY:
+            return []
+        matches = await audio_cache_manager.search(current)
+        labels = [(f"{m.uploader} · {m.title}" if m.uploader else m.title)[:96] for m in matches]
+        counts = Counter(labels)
+        choices = []
+        for match, label in zip(matches, labels):
+            if counts[label] > 1:
+                label = f"{label[:81]} · {match.video_id}"
+            choices.append(app_commands.Choice(
+                name=f"💾 {label[:96]}", value=f"https://youtu.be/{match.video_id}",
+            ))
+        return choices
 
     def _discard_prefetch(self, guild_id):
         task = self._prefetch_tasks.pop(guild_id, None)
@@ -1862,6 +1889,7 @@ class Music(commands.Cog):
             color=discord.Color.blue()
         )
         embed.add_field(name=t("cache_field_tracks"), value=t("cache_track_count", count=stats['total_files']), inline=True)
+        embed.add_field(name=t("cache_field_searchable"), value=t("cache_track_count", count=stats['searchable']), inline=True)
         embed.add_field(name=t("cache_field_size"), value=f"{stats['total_size_mb']}MB", inline=True)
         embed.add_field(name=t("cache_field_downloading"), value=t("cache_track_count", count=stats['currently_downloading']), inline=True)
         if stats['downloading_ids']:

@@ -56,7 +56,7 @@ MESSAGES = {
         "join_failed": "❌ Connection failed: {error}",
         # music_bot: /play
         "play_desc": "Plays a song or playlist.",
-        "play_describe_url": "YouTube/YouTube Music/Spotify/SoundCloud URL or search query",
+        "play_describe_url": "Paste a link or search by track or artist. Choose a 💾 result for instant cached playback.",
         "play_loading_title": "⏳ Loading...",
         "play_loading_desc": "Processing `{query}`...",
         "play_resolve_failed_title": "❌ Source resolution failed",
@@ -192,6 +192,7 @@ MESSAGES = {
         "cache_info_desc": "Shows the audio cache status.",
         "cache_title": "💾 Audio Cache Info",
         "cache_field_tracks": "Cached tracks",
+        "cache_field_searchable": "Searchable tracks",
         "cache_track_count": "{count} tracks",
         "cache_field_size": "Total size",
         "cache_field_downloading": "Downloading",
@@ -251,7 +252,7 @@ MESSAGES = {
         "join_failed": "❌ 연결 실패: {error}",
         # music_bot: /play
         "play_desc": "노래 또는 플레이리스트를 재생합니다.",
-        "play_describe_url": "YouTube/YouTube Music/Spotify/SoundCloud URL 또는 검색어",
+        "play_describe_url": "링크 또는 곡명·가수를 입력하세요. 💾 표시가 있는 곡을 선택하면 캐시에서 바로 재생합니다.",
         "play_loading_title": "⏳ 로딩 중...",
         "play_loading_desc": "`{query}` 처리 중...",
         "play_resolve_failed_title": "❌ 소스 해석 실패",
@@ -387,6 +388,7 @@ MESSAGES = {
         "cache_info_desc": "오디오 캐시 상태를 표시합니다.",
         "cache_title": "💾 오디오 캐시 정보",
         "cache_field_tracks": "캐시된 곡 수",
+        "cache_field_searchable": "검색 가능한 곡",
         "cache_track_count": "{count}곡",
         "cache_field_size": "총 용량",
         "cache_field_downloading": "다운로드 중",

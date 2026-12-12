@@ -12,6 +12,7 @@ from typing import Optional
 
 import yt_dlp
 
+from .search import SearchEntry, normalized
 from ..utils.redaction import redact_input
 from ..i18n import t
 
@@ -40,6 +41,9 @@ class AudioCacheManager:
         self.cache_dir = Path(configured_cache_dir or default_cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._downloading: dict[str, asyncio.Task[bool]] = {}
+        self._index: dict[str, SearchEntry] = {}
+        self._indexed = False
+        self._index_lock = asyncio.Lock()
         # Set by the Music cog once the bot is connected. Cache downloads run
         # in the background, so without this their failures are invisible.
         self.notifier = None
@@ -124,6 +128,45 @@ class AudioCacheManager:
         if type(duration) in (int, float) and 0 < duration < math.inf:
             data["duration"] = duration
         return path, data
+
+    def _scan_index(self):
+        entries = {}
+        for path in self.cache_dir.glob("*.json"):
+            track = self.get_track(path.stem)
+            if track and (entry := SearchEntry.build(path.stem, track[1])):
+                entries[path.stem] = entry
+        return entries
+
+    async def prepare_search(self):
+        if not self._indexed:
+            async with self._index_lock:
+                if not self._indexed:
+                    entries = await asyncio.to_thread(self._scan_index)
+                    # A download may have completed during the initial scan.
+                    entries.update(self._index)
+                    self._index = entries
+                    self._indexed = True
+        return len(self._index)
+
+    async def search(self, text: str, *, exact=False, limit=10) -> list[SearchEntry]:
+        query = normalized(text)
+        if not query or limit < 1:
+            return []
+        await self.prepare_search()
+        words = [word for part in text.split() if (word := normalized(part))]
+        matches = []
+        for entry in self._index.values():
+            rank = entry.rank(query, words)
+            if rank is not None and (not exact or rank == 0):
+                matches.append((rank, entry))
+        matches.sort(key=lambda pair: (pair[0], len(pair[1].title), pair[1].video_id))
+        results = []
+        for _, entry in matches:
+            if self.is_cached(entry.video_id):
+                results.append(entry)
+                if len(results) == limit:
+                    break
+        return results
 
     def _start_download(self, video_id, webpage_url, metadata) -> asyncio.Task[bool]:
         # Register before yielding to the event loop. All waiters, including
@@ -249,6 +292,11 @@ class AudioCacheManager:
                 'cached_at': datetime.now(timezone.utc).isoformat(),
             }
             json_path.write_text(json.dumps(sidecar, ensure_ascii=False, indent=2), encoding='utf-8')
+            entry = SearchEntry.build(video_id, sidecar)
+            if entry:
+                self._index[video_id] = entry
+            else:
+                self._index.pop(video_id, None)
         except Exception as e:
             logger.warning("[Cache] Failed to save metadata for %s: %s", video_id, redact_input(e))
 
@@ -267,6 +315,7 @@ class AudioCacheManager:
                 total_size += info.st_size
         return {
             'total_files': count,
+            'searchable': len(self._index),
             'total_size_mb': round(total_size / 1024 / 1024, 1),
             'currently_downloading': len(self._downloading),
             'downloading_ids': list(self._downloading),
