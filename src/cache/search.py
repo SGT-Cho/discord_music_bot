@@ -39,10 +39,19 @@ class SearchEntry:
         names = {normalized(title), normalized(clean)}
         if len(parts) == 2:
             left, right = map(normalized, parts)
-            names.add(right)
-            names.add(right + left)
-            if artist == right:
-                names.add(left)
+            # Some uploads use 'Track - Artist (Album)' instead of
+            # 'Artist - Track'. Use the uploader to disambiguate the order.
+            right_credit = normalized(parts[1].split("(", 1)[0])
+            if artist and artist == right_credit:
+                names.update((left, artist + left, left + artist))
+            else:
+                names.update((right, right + left))
+                # Bilingual artist credits such as '가수 (Artist) - Track'.
+                # Do not strip qualifiers like '(Live)' from the song title.
+                credit = re.fullmatch(r"(.+?)\s*\(([^()]+)\)", parts[0].strip())
+                if credit:
+                    for alias in map(normalized, credit.groups()):
+                        names.update((alias + right, right + alias))
         if artist:
             names.update(artist + name for name in tuple(names))
             names.add(normalized(clean) + artist)

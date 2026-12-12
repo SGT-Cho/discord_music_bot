@@ -50,6 +50,18 @@ async def test_ambiguous_and_partial_queries_keep_search_fallback(library, monke
     assert track.data["id"] == "testTrack02"
 
 
+async def test_bilingual_and_reversed_credits_preserve_track_versions(library):
+    add(library, "testTrack01", "달빛 (Moon) - Dream [가사/Lyrics]", "Lyrics")
+    add(library, "testTrack02", "Ocean - Wave (First Album)", "Wave - Topic")
+    add(library, "testTrack03", "Moon - Dream (Live)", "Moon")
+    for query in ("달빛 드림", "Wave", "Dre"):
+        assert not await library.search(query, exact=True)
+    for query in ("달빛 Dream", "Moon Dream", "Dream"):
+        assert [m.video_id for m in await library.search(query, exact=True)] == ["testTrack01"]
+    for query in ("Wave Ocean", "Ocean", "Ocean Wave"):
+        assert [m.video_id for m in await library.search(query, exact=True)] == ["testTrack02"]
+
+
 async def test_autocomplete_returns_canonical_links_and_tracks_changes(library):
     assert await library.prepare_search() == 0
     for number in range(13):
