@@ -25,6 +25,7 @@ from src.utils.connection_monitor import ConnectionMonitor, get_connection_monit
 from src.audio import FFmpegOptimizer, stream_recovery, bitrate_manager
 from src.sources import source_resolver, SourceType, URLDetector
 from src.cache import audio_cache_manager
+from src.queue_store import QueueSnapshot, QueueStore, SavedTrack, TrackQueue
 from src.i18n import t
 
 # Logging setup
@@ -790,8 +791,11 @@ class Music(commands.Cog):
     STREAM_RECOVERY_MAX_ATTEMPTS = 3  # re-extract attempts before giving up on a track
     AUTOPLAY_REFRESH_INTERVAL = 10  # refresh reference track every 10 tracks
 
-    def __init__(self, bot):
+    def __init__(self, bot, *, queue_store=None):
         self.bot = bot
+        self.queue_store = queue_store
+        self._initializing = asyncio.Lock()
+        self._resolving_saved = {}
         self.queue = {}
         self.current = {}
         self.reference_track = {}
@@ -825,9 +829,6 @@ class Music(commands.Cog):
     async def cog_load(self):
         count = await audio_cache_manager.prepare_search()
         logger.info("[Search] Indexed %d cached tracks", count)
-        for guild in self.bot.guilds:
-            await self.reset_state(guild.id)
-
         # Background cache downloads fail silently otherwise
         audio_cache_manager.attach_notifier(self.notifier)
 
@@ -872,6 +873,7 @@ class Music(commands.Cog):
         nowplaying message exists.
         """
         if interaction.guild_id and interaction.channel:
+            await self.initialize_guild(interaction.guild_id)
             self.last_command_channel[interaction.guild_id] = interaction.channel
         return True
 
@@ -965,22 +967,75 @@ class Music(commands.Cog):
         return count > 0 and count % self.AUTOPLAY_REFRESH_INTERVAL == 0
 
     def _get_queue_list(self, guild_id: int) -> list:
-        """Return queue contents as a list (public API only)"""
-        q = self.queue.get(guild_id)
-        if q is None or q.empty():
-            return []
-        items = []
-        while not q.empty():
-            try:
-                items.append(q.get_nowait())
-            except asyncio.QueueEmpty:
-                break
-        for item in items:
-            q.put_nowait(item)
-        return items
+        queue = self.queue.get(guild_id)
+        return queue.snapshot() if queue else []
 
-    async def reset_state(self, guild_id):
-        self.queue[guild_id] = asyncio.Queue()
+    async def initialize_guild(self, guild_id):
+        """Restore once per process. A second READY must not clear live playback."""
+        if guild_id in self.queue:
+            return None
+        async with self._initializing:
+            if guild_id in self.queue:
+                return None
+            snapshot = QueueSnapshot(())
+            if self.queue_store:
+                snapshot = await asyncio.to_thread(self.queue_store.load, guild_id)
+            await self.reset_state(guild_id, clear_saved=False)
+            self.autoplay[guild_id] = snapshot.autoplay
+            for entry in snapshot.tracks:
+                self.queue[guild_id].put_nowait(entry)
+            if snapshot.tracks:
+                logger.info("[Queue] Restored %d tracks for guild %s", len(snapshot.tracks), guild_id)
+            return snapshot
+
+    async def restore_guild(self, guild):
+        snapshot = await self.initialize_guild(guild.id)
+        if not snapshot or not snapshot.tracks or not snapshot.active or not snapshot.channel_id:
+            return
+        await self._resume_listening_channel(guild, snapshot.channel_id)
+
+    async def _resume_listening_channel(self, guild, channel_id):
+        channel = guild.get_channel(channel_id)
+        if not channel or not any(not member.bot for member in getattr(channel, "members", ())):
+            return
+        queue = self.queue[guild.id]
+        try:
+            voice = guild.voice_client or await channel.connect(timeout=15, reconnect=False)
+            if voice.channel != channel:
+                return
+            if self.queue.get(guild.id) is not queue or not any(not member.bot for member in channel.members):
+                if self.current.get(guild.id):
+                    return
+                self._intentional_disconnect[guild.id] = True
+                await voice.disconnect()
+                return
+            await self.play_next(guild.id)
+        except Exception as error:
+            logger.warning("[Queue] Could not resume guild %s: %s", guild.id, redact_input(error))
+
+    async def _save_queue(self, guild_id):
+        if self.queue_store is None:
+            return
+        items = self._get_queue_list(guild_id)
+        current = self.current.get(guild_id)
+        if current and not getattr(current, "_skip_requested", False):
+            items.insert(0, current)
+        entries = tuple(saved for item in items if (saved := SavedTrack.from_track(item)))
+        guild = self.bot.get_guild(guild_id)
+        voice = guild.voice_client if guild else None
+        channel_id = getattr(voice.channel, "id", None) if voice else None
+        snapshot = QueueSnapshot(
+            entries, channel_id, bool(voice and voice.is_connected() and not voice.is_paused()),
+            self.autoplay.get(guild_id, True),
+        )
+        try:
+            await self.queue_store.save(guild_id, snapshot)
+        except (OSError, ValueError) as error:
+            logger.error("[Queue] Save failed for guild %s: %s", guild_id, redact_input(error))
+
+    async def reset_state(self, guild_id, *, clear_saved=True):
+        self.queue[guild_id] = TrackQueue()
+        self._resolving_saved.pop(guild_id, None)
         self.current[guild_id] = None
         self.reference_track[guild_id] = None
         self.autoplay_index[guild_id] = 2
@@ -996,6 +1051,8 @@ class Music(commands.Cog):
         # error is never swallowed by the previous session's cooldown.
         self._consecutive_failures[guild_id] = 0
         self.notifier.reset(guild_id)
+        if clear_saved:
+            await self._save_queue(guild_id)
         # Clean up voice monitor tasks
         if guild_id in self._voice_monitor_tasks:
             self._voice_monitor_tasks[guild_id].cancel()
@@ -1051,9 +1108,9 @@ class Music(commands.Cog):
             members = [m for m in voice_client.channel.members if not m.bot]
             if len(members) == 0:
                 logger.info(f"[Guild {guild_id}] Alone for 5 minutes, leaving voice channel automatically")
+                await self.reset_state(guild_id)
                 self._intentional_disconnect[guild_id] = True
                 await voice_client.disconnect()
-                await self.reset_state(guild_id)
             else:
                 logger.info(f"[Guild {guild_id}] Post-timeout check: users present, staying connected")
 
@@ -1113,7 +1170,7 @@ class Music(commands.Cog):
         else:
             try:
                 await channel.connect()
-                await self.reset_state(interaction.guild.id)
+                await self.initialize_guild(interaction.guild.id)
             except Exception as e:
                 logger.error(f"Voice channel connection failed: {e}")
                 await interaction.edit_original_response(content=t("join_connect_failed_channel", channel=channel.name, error=e), embed=None, view=None)
@@ -1132,7 +1189,7 @@ class Music(commands.Cog):
             if voice_client.channel != channel: await voice_client.move_to(channel); msg = t("join_moved", channel=channel.name)
             else: msg = t("join_already_connected")
         else:
-            try: await channel.connect(); await self.reset_state(interaction.guild.id); msg = t("join_connected", channel=channel.name)
+            try: await channel.connect(); await self.initialize_guild(interaction.guild.id); msg = t("join_connected", channel=channel.name)
             except Exception as e: msg = t("join_failed", error=e)
         await interaction.followup.send(msg, ephemeral=True)
 
@@ -1141,12 +1198,13 @@ class Music(commands.Cog):
     async def play(self, interaction: discord.Interaction, url_or_search: str):
         guild_id = interaction.guild.id
         logger.debug(f"[/play Guild {guild_id}] ====== Command START with: {redact_input(url_or_search)} ======")
-        if guild_id not in self.queue: await self.reset_state(guild_id)
+        await self.initialize_guild(guild_id)
 
         await interaction.response.defer(ephemeral=False, thinking=True) # public response
 
         if not await self.join_logic(interaction): return # exit if join_logic returns False (user error, etc.)
 
+        session = self.queue[guild_id]
         voice_client = interaction.guild.voice_client # re-fetch voice_client after join_logic
         if not voice_client or not voice_client.is_connected(): # if join_logic failed to connect
              # join_logic already sent the user an error message
@@ -1199,6 +1257,8 @@ class Music(commands.Cog):
                 logger.error(f"Failed to process resolved URL {redact_input(resolved_url)}: {redact_input(e)}")
                 continue
         
+        if session is not self.queue.get(guild_id):
+            return
         if not all_tracks:
             error_embed = discord.Embed(
                 title=t("play_failed_title"),
@@ -1211,6 +1271,10 @@ class Music(commands.Cog):
         num_added = 0; first_track_title = t("track_unknown")
         if all_tracks : first_track_title = all_tracks[0].title
         for track in all_tracks: await self.queue[guild_id].put(track); num_added += 1
+        self._discard_prefetch(guild_id)
+        await self._save_queue(guild_id)
+        if session is not self.queue.get(guild_id):
+            return
         
         if num_added == 0 : # tracks list was returned but nothing was added due to filtering, etc. (should not happen in theory)
              error_embed = discord.Embed(title=t("play_no_result_title"), description=t("play_no_result_desc"), color=discord.Color.orange())
@@ -1228,7 +1292,8 @@ class Music(commands.Cog):
         await self.nowplaying_message[guild_id].edit(embed=add_embed)
 
         # Set reference track and index for autoplay (always based on the last added track)
-        self._discard_prefetch(guild_id)
+        if session is not self.queue.get(guild_id):
+            return
         self.reference_track[guild_id] = all_tracks[-1]
         self.autoplay_index[guild_id] = 2
 
@@ -1287,46 +1352,39 @@ class Music(commands.Cog):
                 return tracks
         return []
 
-    async def handle_voice_disconnect(self, guild_id):
-        """Handle automatic reconnection when the voice connection drops"""
+    async def handle_voice_disconnect(self, guild_id, channel_id):
+        """Keep the interrupted queue even when nobody remains to reconnect."""
         guild = self.bot.get_guild(guild_id)
-        if not guild:
+        if not guild or guild_id not in self.queue:
             return
-
-        voice_client = guild.voice_client
-
-        # Ignore if already connected
-        if voice_client and voice_client.is_connected():
+        voice = guild.voice_client
+        if voice and voice.is_connected():
             return
-
-        # Clean up stale voice_client
-        if voice_client:
+        if voice:
             try:
-                await voice_client.disconnect(force=True)
-            except Exception:
-                pass
+                await voice.disconnect(force=True)
+            except discord.DiscordException as error:
+                logger.warning("[Queue] Voice cleanup failed: %s", redact_input(error))
 
-        # Attempt reconnect if a track was playing
-        if self.current.get(guild_id) or not self.queue[guild_id].empty():
-            logger.warning(f"[Guild {guild_id}] Voice disconnected, attempting to reconnect...")
+        self._requeue_interrupted(guild_id)
+        if not self.queue[guild_id].empty():
+            await self._save_queue(guild_id)
+            await self._resume_listening_channel(guild, channel_id)
 
-            for channel in guild.voice_channels:
-                non_bot_members = [m for m in channel.members if not m.bot]
-                if len(non_bot_members) > 0:
-                    try:
-                        await channel.connect()
-                        logger.info(f"[Guild {guild_id}] Successfully reconnected to {channel.name}")
+    def _requeue_interrupted(self, guild_id):
+        current = self.current.get(guild_id)
+        if current and not getattr(current, "_skip_requested", False):
+            entry = SavedTrack.from_track(current)
+            if entry:
+                queue = TrackQueue()
+                queue.put_nowait(entry)
+                for queued in self._get_queue_list(guild_id):
+                    queue.put_nowait(queued)
+                self.queue[guild_id] = queue
+        self.current[guild_id] = None
+        self.is_playing[guild_id] = False
+        self._discard_prefetch(guild_id)
 
-                        # Resume playback
-                        if self.current.get(guild_id):
-                            await self.play_next(guild_id)
-                        return
-                    except Exception as e:
-                        logger.error(f"[Guild {guild_id}] Failed to reconnect: {e}")
-
-            logger.warning(f"[Guild {guild_id}] No suitable voice channel found for reconnection")
-            await self.reset_state(guild_id)
-    
     def _play_voice(self, guild, track):
         """Schedule completion on the bot loop, bound to this playback only."""
         voice = guild.voice_client
@@ -1400,6 +1458,7 @@ class Music(commands.Cog):
                             replacement.volume = current.volume
                             replacement.data["autoplay"] = current.data.get("autoplay", False)
                             self._play_voice(guild, replacement)
+                            await self._save_queue(guild_id)
                             return
                     except Exception as recovery_error:
                         logger.error("[Guild %s] Recovery failed: %s", guild_id, redact_input(recovery_error))
@@ -1438,14 +1497,15 @@ class Music(commands.Cog):
         if not voice_client or not voice_client.is_connected():
             logger.warning(f"[AfterSong Guild {guild_id}] Voice disconnected after song")
             # Reconnection is handled in on_voice_state_update → handle_voice_disconnect
-            self.is_playing[guild_id] = False
-            self.current[guild_id] = None
+            self._requeue_interrupted(guild_id)
+            await self._save_queue(guild_id)
             return
 
         logger.info(f"[AfterSong Guild {guild_id}] Voice still connected")
 
         self.is_playing[guild_id] = False
         self.current[guild_id] = None
+        await self._save_queue(guild_id)
         await self.play_next(guild_id)
 
     @measure_performance("play_next")
@@ -1471,7 +1531,32 @@ class Music(commands.Cog):
         is_autoplay_track = False # whether the upcoming track came from autoplay
 
         if not self.queue[guild_id].empty():
-            next_track_to_play = await self.queue[guild_id].get()
+            queue = self.queue[guild_id]
+            entry = queue.first()
+            if isinstance(entry, SavedTrack):
+                if guild_id in self._resolving_saved:
+                    return
+                self._resolving_saved[guild_id] = entry
+                try:
+                    tracks = await YTDLSource.from_url(
+                        f"https://www.youtube.com/watch?v={entry.video_id}",
+                        stream=True, playlist_items_limit=1,
+                    )
+                finally:
+                    if self._resolving_saved.get(guild_id) is entry:
+                        self._resolving_saved.pop(guild_id)
+                if self.queue.get(guild_id) is not queue or queue.empty() or queue.first() is not entry:
+                    return
+                if not tracks:
+                    await self.notify_user(guild_id, "restore_failed", "notify_restore_failed", title=entry.title)
+                    return
+                next_track_to_play = tracks[0]
+                next_track_to_play.volume = entry.volume
+                next_track_to_play.data["autoplay"] = entry.autoplay
+                if entry.autoplay and not self.reference_track.get(guild_id):
+                    self.reference_track[guild_id] = next_track_to_play
+            else:
+                next_track_to_play = entry
             is_autoplay_track = next_track_to_play.data.get('autoplay', False) # marked when enqueued
         elif self.autoplay.get(guild_id, True): # queue empty and autoplay enabled
             task = self._start_prefetch(guild_id)
@@ -1500,6 +1585,9 @@ class Music(commands.Cog):
             if guild.voice_client is not voice_client or not voice_client.is_connected():
                 return
             self._play_voice(guild, next_track_to_play)
+            if not self.queue[guild_id].empty():
+                self.queue[guild_id].get_nowait()
+                self.queue[guild_id].task_done()
 
             # Add to playback history (duplicate prevention)
             track_video_id = self._get_video_id_from_track(next_track_to_play)
@@ -1524,6 +1612,7 @@ class Music(commands.Cog):
                     self._discard_prefetch(guild_id)
                     logger.info(f"[PlayNext Guild {guild_id}] 🔄 Reference track refreshed after {autoplay_count} autoplay tracks: {next_track_to_play.title}")
 
+            await self._save_queue(guild_id)
             await self.update_nowplaying_ui(guild)
             if self.current.get(guild_id) is not next_track_to_play:
                 return
@@ -1541,6 +1630,7 @@ class Music(commands.Cog):
         else:
             logger.warning(f"[PlayNext Guild {guild_id}] ❌ No track to play (queue empty, autoplay failed or disabled)")
             self.current[guild_id] = None; self.is_playing[guild_id] = False
+            await self._save_queue(guild_id)
             if self.autoplay.get(guild_id, True) and self.reference_track.get(guild_id):
                  logger.info(f"[PlayNext Guild {guild_id}] Autoplay was enabled but no track found - playback stopped")
                  # Whether to disable autoplay after failure (to avoid infinite loops) is a policy decision
@@ -1718,6 +1808,7 @@ class Music(commands.Cog):
                 return
             current._skip_requested = True
             voice_client.stop() # the after callback (play_next_after_song) runs automatically
+            await self._save_queue(guild_id)
         else:
             # use followup after defer
             await interaction.followup.send(t("skip_nothing"), ephemeral=True)
@@ -1734,6 +1825,7 @@ class Music(commands.Cog):
         
         new_volume = value / 100.0
         voice_client.source.volume = new_volume
+        await self._save_queue(interaction.guild.id)
         
         await interaction.followup.send(t("volume_set", value=value), ephemeral=True)
         await self.update_nowplaying_ui(interaction.guild)
@@ -1765,6 +1857,9 @@ class Music(commands.Cog):
             await voice_client.disconnect() # leave the voice channel
 
             await interaction.followup.send(embed=stop_embed) # first response after defer, so use followup
+        elif guild_id in self.queue and not self.queue[guild_id].empty():
+            await self.reset_state(guild_id)
+            await interaction.followup.send(t("queue_cleared"), ephemeral=True)
         else:
             await interaction.followup.send(t("stop_not_connected"), ephemeral=True)
 
@@ -1774,7 +1869,9 @@ class Music(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         voice_client = interaction.guild.voice_client
         if voice_client and voice_client.is_playing():
-            voice_client.pause(); await interaction.followup.send(t("pause_done"), ephemeral=True)
+            voice_client.pause()
+            await self._save_queue(interaction.guild.id)
+            await interaction.followup.send(t("pause_done"), ephemeral=True)
             await self.update_nowplaying_ui(interaction.guild)
         else: await interaction.followup.send(t("pause_nothing"), ephemeral=True)
 
@@ -1783,8 +1880,17 @@ class Music(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         voice_client = interaction.guild.voice_client
         if voice_client and voice_client.is_paused():
-            voice_client.resume(); await interaction.followup.send(t("resume_done"), ephemeral=True)
+            voice_client.resume()
+            await self._save_queue(interaction.guild.id)
+            await interaction.followup.send(t("resume_done"), ephemeral=True)
             await self.update_nowplaying_ui(interaction.guild)
+        elif (not self.is_playing.get(interaction.guild.id)
+              and interaction.guild.id in self.queue and not self.queue[interaction.guild.id].empty()):
+            if not await self.join_logic(interaction):
+                return
+            await self.play_next(interaction.guild.id)
+            key = "resume_done" if self.is_playing[interaction.guild.id] else "resume_pending"
+            await interaction.followup.send(t(key), ephemeral=True)
         else: await interaction.followup.send(t("resume_nothing"), ephemeral=True)
 
     @app_commands.command(name="queue", description=t("queue_desc"))
@@ -1813,9 +1919,9 @@ class Music(commands.Cog):
         if index <= 0: await interaction.followup.send(t("remove_invalid_index"), ephemeral=True); return
         temp_q = self._get_queue_list(guild_id)
         if 0 < index <= len(temp_q):
-            removed = temp_q.pop(index - 1); new_async_q = asyncio.Queue()
-            for item in temp_q: await new_async_q.put(item)
-            self.queue[guild_id] = new_async_q
+            removed = temp_q.pop(index - 1)
+            self.queue[guild_id].remove(index - 1)
+            await self._save_queue(guild_id)
             await interaction.followup.send(t("remove_done", title=removed.title), ephemeral=True)
             await self.update_nowplaying_ui(interaction.guild)
         else: await interaction.followup.send(t("remove_out_of_range", max=len(temp_q)), ephemeral=True)
@@ -1871,6 +1977,7 @@ class Music(commands.Cog):
             msg = t("autoplay_disabled")
         else: msg = t("autoplay_usage"); await interaction.followup.send(msg, ephemeral=True); return
         
+        await self._save_queue(guild_id)
         await interaction.followup.send(msg, ephemeral=True)
         if state_lower == "on" and not self.is_playing.get(guild_id) and self.queue[guild_id].empty():
              # If nothing is playing and the queue is empty, try fetching the next track right after enabling autoplay
@@ -1912,14 +2019,13 @@ async def on_ready():
         # Docker uses this per-container marker for bounded deployment
         # readiness. /tmp starts fresh for every recreated container.
         Path("/tmp/musicbot-ready").touch()
-        music_cog = bot.get_cog("Music")
-        if music_cog:
-            for guild in bot.guilds:
-                await music_cog.reset_state(guild.id)
         synced = await bot.tree.sync()
         logger.info(f"✅ Synced {len(synced)} slash commands!")
     except Exception as e:
         logger.error(f"❌ Error while syncing slash commands: {e}")
+    music_cog = bot.get_cog("Music")
+    if music_cog:
+        await asyncio.gather(*(music_cog.restore_guild(guild) for guild in bot.guilds))
 
 @bot.event
 async def on_command_error(ctx, error):
@@ -1941,7 +2047,7 @@ async def on_guild_join(guild: discord.Guild):
     logger.info(f"Bot joined a new server: {guild.name} (ID: {guild.id})")
     music_cog = bot.get_cog("Music")
     if music_cog:
-        await music_cog.reset_state(guild.id)
+        await music_cog.initialize_guild(guild.id)
 
 @bot.event
 async def on_voice_state_update(member, before, after):
@@ -1988,7 +2094,7 @@ async def on_voice_state_update(member, before, after):
                     return
 
                 # Internal reconnect failed → attempt manual reconnect
-                await music_cog.handle_voice_disconnect(guild_id)
+                await music_cog.handle_voice_disconnect(guild_id, before.channel.id)
             finally:
                 music_cog._reconnecting[guild_id] = False
         return
@@ -2011,7 +2117,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 async def main():
     discord.utils.setup_logging() # enable the discord library's own logging (optional)
     async with bot:
-        await bot.add_cog(Music(bot))
+        await bot.add_cog(Music(bot, queue_store=QueueStore(audio_cache_manager.cache_dir / ".queues")))
         token = os.getenv("DISCORD_TOKEN") or os.getenv("discord_token")
         if not token:
             raise RuntimeError("DISCORD_TOKEN is not configured")

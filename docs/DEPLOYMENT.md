@@ -66,6 +66,40 @@ to the `musicbot-observer` SSH host. On the monitoring host, dedicate a key to
 independently to detect missing or stale heartbeats even if the bot host is
 offline. No Discord credential or media is sent with the heartbeat.
 
+To deliver host outages independently of the mini, give the observer a
+dedicated Discord webhook for the operations channel. Store it as a protected
+systemd credential and pass the file to the existing timer service, for example:
+
+```ini
+[Service]
+LoadCredential=discord-webhook:/etc/musicbot-observer/discord-webhook
+ExecStart=
+ExecStart=/usr/bin/python3 /opt/musicbot/tools/musicbot_observer.py --state /var/lib/musicbot-observer check --webhook-file %d/discord-webhook
+```
+
+Adapt the paths to the installed service and its user. A heartbeat older than
+12 minutes or a canary older than 18 hours is stale. A failed delivery is
+retried on the next check. A new incident or recovery is sent once Discord
+acknowledges the previous transition. Keep the webhook off the command line
+and out of the repository.
+
+## Cached search and queue recovery
+
+The bot indexes completed MP3s with JSON sidecars on startup. `/play` suggests
+local matches by title and artist. An unambiguous exact match skips remote
+search. New downloads update the index without a restart.
+
+Keep the audio directory mounted read/write across container replacements.
+The bot stores a private JSON snapshot per guild in `.queues/` under that
+directory. It saves YouTube IDs, display titles, volume, autoplay and the
+voice channel, excluding signed media URLs and authentication headers.
+When the bot restarts, the interrupted track starts from the beginning if
+playback was active and listeners remain in the original channel. Otherwise
+use `/queue` and `/resume` to inspect and resume it, or `/stop` to discard it.
+An unavailable track stays at the front for retry or removal with `/remove 1`.
+
+## Smoke test stages
+
 `tools/ytdlp_smoke.py` performs four release-gating checks:
 
 | Check | What it proves |

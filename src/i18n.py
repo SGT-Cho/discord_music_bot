@@ -127,11 +127,14 @@ MESSAGES = {
         "stop_title": "⏹️ Playback Stopped",
         "stop_embed_desc": "{user} stopped playback and the bot left the voice channel.",
         "stop_not_connected": "❌ The bot is not connected to a voice channel.",
+        "queue_cleared": "The saved queue has been cleared.",
+        "resume_pending": "Unable to start playback. Your queue is still saved.",
+        "notify_restore_failed": "Could not reload **{title}**. Try /resume again or use /remove 1 to skip it.",
         # music_bot: /pause & /resume
         "pause_desc": "Pauses the current track.",
         "pause_done": "⏸️ Paused.",
         "pause_nothing": "❌ Nothing to pause or already paused.",
-        "resume_desc": "Resumes the paused track.",
+        "resume_desc": "Resume playback or start a restored queue.",
         "resume_done": "▶️ Resumed.",
         "resume_nothing": "❌ Nothing to resume or already playing.",
         # music_bot: /queue
@@ -323,11 +326,14 @@ MESSAGES = {
         "stop_title": "⏹️ 재생 중지",
         "stop_embed_desc": "{user} 님에 의해 음악 재생이 중지되고 음성 채널을 나갔습니다.",
         "stop_not_connected": "❌ 봇이 음성 채널에 연결되어 있지 않습니다.",
+        "queue_cleared": "저장된 대기열을 비웠습니다.",
+        "resume_pending": "재생을 시작하지 못했습니다. 대기열은 저장되어 있습니다.",
+        "notify_restore_failed": "**{title}** 곡을 불러오지 못했습니다. /resume으로 다시 시도하거나 /remove 1로 건너뛰세요.",
         # music_bot: /pause & /resume
         "pause_desc": "현재 재생 중인 음악을 일시정지합니다.",
         "pause_done": "⏸️ 일시정지됨.",
         "pause_nothing": "❌ 일시정지할 음악이 없거나 이미 정지 상태.",
-        "resume_desc": "일시정지된 음악을 다시 재생합니다.",
+        "resume_desc": "일시정지한 음악을 재생하거나 복원된 대기열을 시작합니다.",
         "resume_done": "▶️ 다시 재생.",
         "resume_nothing": "❌ 다시 재생할 음악이 없거나 이미 재생 중.",
         # music_bot: /queue
