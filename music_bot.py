@@ -149,7 +149,6 @@ class YTDLSource(discord.PCMVolumeTransformer):
 
     def __init__(self, source, *, data, volume=0.5):
         super().__init__(source, volume)
-        self.data = data
         # Try various title fields to find a usable title
         self.title = (
             data.get("title") or 
@@ -182,6 +181,15 @@ class YTDLSource(discord.PCMVolumeTransformer):
         self.thumbnail = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg" if video_id else None
         self.duration = data.get("duration")
         self.uploader = data.get("uploader")
+        # QueuedAudio owns the stream. Keep the queue independent of the
+        # extractor's large format lists and transient signed metadata.
+        self.data = {
+            "id": video_id, "title": self.title, "webpage_url": self.video_url,
+            "thumbnail": self.thumbnail, "duration": self.duration, "uploader": self.uploader,
+        }
+        for field in ("autoplay", "mix_index", "bitrate"):
+            if field in data:
+                self.data[field] = data[field]
 
     @classmethod
     def _cached_youtube_track(cls, url, title=None):
@@ -356,12 +364,16 @@ class YTDLSource(discord.PCMVolumeTransformer):
             logger.info(f"[DEBUG from_url] ({reason}) Trying 'fast options (ID list)' (extract_flat=True, timeout: {TIMEOUT_INITIAL_EXTRACT_FLAT_TRUE}s).")
             fast_options = ytdl_format_options.copy()
             fast_options.update({'extract_flat': True, 'socket_timeout': 10, 'noplaylist': not is_direct_playlist_url})
+            if is_direct_playlist_url:
+                fast_options['playlistend'] = playlist_items_limit
             data = await _run_ytdl_extract_with_timeout(fast_options, TIMEOUT_INITIAL_EXTRACT_FLAT_TRUE, "fast options (ID list)", url_or_search)
 
         if not data and not is_search_query:
             logger.info(f"[DEBUG from_url] Trying 'minimal options (ID list)' (extract_flat=True, timeout: {TIMEOUT_INITIAL_EXTRACT_FLAT_TRUE}s).")
             minimal_options = ytdl_format_options.copy()
             minimal_options.update({'format': 'worst', 'extract_flat': True, 'socket_timeout': 7, 'noplaylist': not is_direct_playlist_url})
+            if is_direct_playlist_url:
+                minimal_options['playlistend'] = playlist_items_limit
             data = await _run_ytdl_extract_with_timeout(minimal_options, TIMEOUT_INITIAL_EXTRACT_FLAT_TRUE, "minimal options (ID list)", url_or_search)
 
         if not data:
@@ -400,7 +412,8 @@ class YTDLSource(discord.PCMVolumeTransformer):
                         return []
                     playlist_url_to_refetch_full_entries = f"https://www.youtube.com/playlist?list={current_playlist_id_for_refetch}"
                     entries_full_options = ytdl_format_options.copy()
-                    entries_full_options.update({'extract_flat': False, 'noplaylist': False})
+                    entries_full_options.update({'extract_flat': False, 'noplaylist': False,
+                                                 'playlistend': playlist_items_limit})
                     logger.debug(f"[from_url] Using this URL(ID) for full re-extraction of '{playlist_title}': {playlist_url_to_refetch_full_entries}")
                     data_with_full_entries = await _run_ytdl_extract_with_timeout(
                         entries_full_options, TIMEOUT_PLAYLIST_RESCAN_ENTRIES,
@@ -448,6 +461,11 @@ class YTDLSource(discord.PCMVolumeTransformer):
                                 cached = cls._cached_youtube_track(item_url, item_title)
                                 if cached:
                                     return cached
+
+                            # Detailed search results already contain checked audio.
+                            # Preserve separate playback state for repeated entries.
+                            if is_stream_url(item_meta.get("url")):
+                                return await cls._stream_track(item_meta, item_url, allow_cache=allow_cache)
 
                             # Per-item options
                             item_opts = ytdl_format_options.copy()
@@ -1073,9 +1091,9 @@ class Music(commands.Cog):
             await self.nowplaying_message[guild_id].edit(embed=error_embed)
             return
         
-        # Update the loading message (with multi-source info)
-        loading_embed.description = t("play_processing_multi", count=len(resolved_urls))
-        await self.nowplaying_message[guild_id].edit(embed=loading_embed)
+        if len(resolved_urls) > 1:
+            loading_embed.description = t("play_processing_multi", count=len(resolved_urls))
+            await self.nowplaying_message[guild_id].edit(embed=loading_embed)
         
         all_tracks = []
         for resolved_url in resolved_urls:
@@ -1442,6 +1460,11 @@ class Music(commands.Cog):
                     self._discard_prefetch(guild_id)
                     logger.info(f"[PlayNext Guild {guild_id}] 🔄 Reference track refreshed after {autoplay_count} autoplay tracks: {next_track_to_play.title}")
 
+            # Resolve the next candidate while persistence and Discord updates
+            # are waiting. Reset, manual additions and toggles cancel this task.
+            if self.queue[guild_id].empty():
+                self._start_prefetch(guild_id)
+
             await self._save_queue(guild_id)
             await self.update_nowplaying_ui(guild)
             if self.current.get(guild_id) is not next_track_to_play:
@@ -1454,9 +1477,6 @@ class Music(commands.Cog):
                 stream_recovery.monitor_voice_connection(voice_client, guild_id)
             )
             
-            # Prefetch the next autoplay track (attempted whenever autoplay is enabled, regardless of the current track's origin)
-            if self.queue[guild_id].empty():
-                self._start_prefetch(guild_id)
         else:
             logger.warning(f"[PlayNext Guild {guild_id}] ❌ No track to play (queue empty, autoplay failed or disabled)")
             self.current[guild_id] = None; self.is_playing[guild_id] = False
@@ -1820,7 +1840,8 @@ class Music(commands.Cog):
 
     @app_commands.command(name="cache-info", description=t("cache_info_desc"))
     async def cache_info(self, interaction: discord.Interaction):
-        stats = audio_cache_manager.get_cache_stats()
+        await interaction.response.defer(ephemeral=True)
+        stats = await asyncio.to_thread(audio_cache_manager.get_cache_stats)
         embed = discord.Embed(
             title=t("cache_title"),
             color=discord.Color.blue()
@@ -1836,7 +1857,7 @@ class Music(commands.Cog):
                 inline=False
             )
         embed.set_footer(text=t("cache_footer", path=stats['cache_dir']))
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
 @bot.event
 async def on_ready():

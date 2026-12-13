@@ -6,18 +6,54 @@ import os
 import re
 import stat
 import traceback
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 import yt_dlp
 
-from .search import SearchEntry, normalized
-from ..media_policy import MediaDL
+from .search import SearchEntry, SearchIndex, normalized
+from ..media_policy import MediaDL, is_stream_url, stream_headers
 from ..utils.redaction import redact_input
 from ..i18n import t
 
 logger = logging.getLogger(__name__)
+
+
+def _resolved_audio(video_id, webpage_url, metadata):
+    """Reuse a resolved YouTube audio format only for its original video."""
+    if (not isinstance(video_id, str) or not isinstance(metadata, dict) or metadata.get("extractor_key") != "Youtube"
+            or metadata.get("id") != video_id or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id)
+            or webpage_url != f"https://www.youtube.com/watch?v={video_id}"
+            or metadata.get("webpage_url") != webpage_url or metadata.get("is_live")
+            or not is_stream_url(metadata.get("url")) or not isinstance(metadata.get("formats"), list)
+            or metadata.get("requested_formats") or metadata.get("fragments")
+            or metadata.get("section_start") is not None or metadata.get("section_end") is not None):
+        return None
+
+    # yt-dlp orders formats from least to most preferred. Match the cache's
+    # bestaudio[protocol=https] choice, which can differ from the live player.
+    for fmt in reversed(metadata["formats"]):
+        if (not isinstance(fmt, dict) or fmt.get("protocol") != "https"
+                or fmt.get("vcodec") != "none" or fmt.get("acodec") in (None, "none")):
+            continue
+        headers = fmt.get("http_headers") or metadata.get("http_headers") or {}
+        if (not isinstance(headers, Mapping) or fmt.get("requested_formats")
+                or fmt.get("ext") not in ("webm", "m4a") or not is_stream_url(fmt.get("url"))
+                or fmt.get("has_drm") or fmt.get("fragments") or fmt.get("manifest_url")
+                or fmt.get("section_start") is not None or fmt.get("section_end") is not None):
+            return None
+        # No extractor hooks, filenames, cookies or external download options.
+        # process_info mutates its argument, so use an independent small dict.
+        return {
+            "id": video_id, "title": metadata.get("title") or video_id, "webpage_url": webpage_url,
+            "url": fmt["url"], "ext": fmt["ext"], "protocol": "https",
+            "vcodec": "none", "acodec": fmt["acodec"], "format_id": fmt.get("format_id"),
+            "http_headers": stream_headers(headers),
+            "downloader_options": {"http_chunk_size": 10 * 1024 * 1024},
+        }
+    return None
 
 
 class _DownloadLogger:
@@ -42,7 +78,11 @@ class AudioCacheManager:
         self.cache_dir = Path(configured_cache_dir or default_cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._downloading: dict[str, asyncio.Task[bool]] = {}
-        self._index: dict[str, SearchEntry] = {}
+        # Each download can launch FFmpeg. Leave executor threads and CPU
+        # available for the next track's extraction and live audio decoding.
+        self._download_slots = asyncio.Semaphore(2)
+        self._index = SearchIndex()
+        self._index_removed: set[str] = set()
         self._indexed = False
         self._index_lock = asyncio.Lock()
         # Set by the Music cog once the bot is connected. Cache downloads run
@@ -133,7 +173,7 @@ class AudioCacheManager:
         return path, data
 
     def _scan_index(self):
-        entries = {}
+        entries = SearchIndex()
         for path in self.cache_dir.glob("*.json"):
             track = self.get_track(path.stem)
             if track and (entry := SearchEntry.build(path.stem, track[1])):
@@ -147,6 +187,10 @@ class AudioCacheManager:
                     entries = await asyncio.to_thread(self._scan_index)
                     # A download may have completed during the initial scan.
                     entries.update(self._index)
+                    # Metadata can also be invalidated while the worker reads it.
+                    for video_id in self._index_removed:
+                        entries.pop(video_id, None)
+                    self._index_removed.clear()
                     self._index = entries
                     self._indexed = True
         return len(self._index)
@@ -157,14 +201,8 @@ class AudioCacheManager:
             return []
         await self.prepare_search()
         words = [word for part in text.split() if (word := normalized(part))]
-        matches = []
-        for entry in self._index.values():
-            rank = entry.rank(query, words)
-            if rank is not None and (not exact or rank == 0):
-                matches.append((rank, entry))
-        matches.sort(key=lambda pair: (pair[0], len(pair[1].title), pair[1].video_id))
         results = []
-        for _, entry in matches:
+        for entry in self._index.ranked(query, words, exact=exact):
             if self.is_cached(entry.video_id):
                 results.append(entry)
                 if len(results) == limit:
@@ -176,10 +214,38 @@ class AudioCacheManager:
         # background prefetches, share a single bounded retry budget.
         task = self._downloading.get(video_id)
         if task is None or task.done():
-            task = asyncio.create_task(self._download(video_id, webpage_url, metadata))
+            audio = _resolved_audio(video_id, webpage_url, metadata)
+            # Avoid keeping every available format and thumbnail alive while
+            # a background download is waiting for its slot.
+            fields = ("title", "uploader", "channel", "duration")
+            sidecar = {k: metadata[k] for k in fields if k in metadata} if isinstance(metadata, dict) else None
+            task = asyncio.create_task(self._download(video_id, audio, sidecar))
             self._downloading[video_id] = task
             task.add_done_callback(lambda done: self._forget_download(video_id, done))
         return task
+
+    async def _download_attempt(self, video_id, download):
+        async with self._download_slots:
+            if self.is_cached(video_id):
+                return False
+            worker = asyncio.get_running_loop().run_in_executor(None, download)
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # An executor thread keeps writing after cancellation. Retain
+                # the slot and ID until it finishes, even after a second cancel.
+                while not worker.done():
+                    try:
+                        await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not worker.cancelled():
+                    worker.exception()
+                self._cleanup_temp_files(video_id)
+                raise
+            return True
 
     def _forget_download(self, video_id, task):
         if self._downloading.get(video_id) is task:
@@ -197,7 +263,7 @@ class AudioCacheManager:
         # by yt-dlp in its executor thread.
         return await asyncio.shield(self._start_download(video_id, webpage_url, metadata))
 
-    async def _download(self, video_id, webpage_url, metadata) -> bool:
+    async def _download(self, video_id, audio, metadata) -> bool:
         if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id):
             return False
         # The cache accepts only YouTube video IDs and never follows a
@@ -210,7 +276,6 @@ class AudioCacheManager:
 
         try:
             logger.info(f"[Cache] Downloading: {video_id} ({redact_input(webpage_url)})")
-            self._cleanup_temp_files(video_id)
 
             ydl_opts = {
                 'format': 'bestaudio[protocol=https]/best[protocol=https]',
@@ -234,10 +299,15 @@ class AudioCacheManager:
                 }],
             }
 
-            loop = asyncio.get_running_loop()
-
             def _download():
+                if attempt == 1:
+                    self._cleanup_temp_files(video_id)
                 with MediaDL(ydl_opts) as ydl:
+                    if attempt == 1 and audio is not None:
+                        # Keep MediaDL's checked HTTP downloader and local-only
+                        # FFmpeg conversion. Every retry gets a fresh lookup.
+                        ydl.process_info(audio)
+                        return
                     status = ydl.download([webpage_url])
                     if status:
                         raise yt_dlp.utils.DownloadError(f"Downloader exited with status {status}")
@@ -247,7 +317,8 @@ class AudioCacheManager:
             # media URL or resuming a partial file from that request.
             for attempt in range(1, 4):
                 try:
-                    await loop.run_in_executor(None, _download)
+                    if not await self._download_attempt(video_id, _download):
+                        return True
                 except yt_dlp.utils.DownloadError as error:
                     if attempt == 3 or not re.search(r"\bHTTP(?:\s+Error)?\s+403\b", str(error), re.I):
                         raise
@@ -296,16 +367,19 @@ class AudioCacheManager:
                 'title': metadata.get('title', ''),
                 'uploader': metadata.get('uploader', metadata.get('channel', '')),
                 'duration': metadata.get('duration', 0),
-                'thumbnail': metadata.get('thumbnail', ''),
-                'webpage_url': metadata.get('webpage_url', ''),
+                'thumbnail': f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                'webpage_url': f"https://www.youtube.com/watch?v={video_id}",
                 'cached_at': datetime.now(timezone.utc).isoformat(),
             }
             json_path.write_text(json.dumps(sidecar, ensure_ascii=False, indent=2), encoding='utf-8')
             entry = SearchEntry.build(video_id, sidecar)
             if entry:
                 self._index[video_id] = entry
+                self._index_removed.discard(video_id)
             else:
                 self._index.pop(video_id, None)
+                if not self._indexed:
+                    self._index_removed.add(video_id)
         except Exception as e:
             logger.warning("[Cache] Failed to save metadata for %s: %s", video_id, redact_input(e))
 

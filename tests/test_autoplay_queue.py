@@ -63,6 +63,86 @@ async def test_mix_recovers_after_bad_detail_without_repeating_selection(setup_m
     create.assert_not_called()
 
 
+async def test_search_reuses_resolved_audio_without_second_extraction(setup_mix, monkeypatch):
+    cache, extract, create = setup_mix
+    monkeypatch.setattr(cache, "schedule_cache", AsyncMock())
+    resolved = {"id": FIRST, "title": "Search result", "url": "https://media.googlevideo.com/audio",
+                "http_headers": {"User-Agent": "test"}}
+    extract.side_effect = [{"_type": "playlist", "entries": [resolved]}, resolved]
+    [track] = await YTDLSource.from_url("a new song", stream=True)
+    assert track.data["id"] == FIRST
+    assert track.original.stream_url == resolved["url"]
+    assert track.original.headers == resolved["http_headers"]
+    assert extract.call_args_list[0].args == ("ytsearch1:a new song",)
+    assert extract.call_count == 1
+    cache.schedule_cache.assert_awaited_once()
+    create.assert_not_called()
+
+
+async def test_resolved_duplicate_entries_keep_independent_audio_state(setup_mix, monkeypatch):
+    cache, extract, create = setup_mix
+    monkeypatch.setattr(cache, "schedule_cache", AsyncMock())
+    resolved = {"id": SECOND, "title": "Repeat", "url": "https://media.googlevideo.com/audio"}
+    extract.side_effect = [{"_type": "playlist", "entries": [resolved, resolved]}, resolved, resolved]
+    tracks = await YTDLSource.from_url("https://www.youtube.com/playlist?list=PLexample", stream=True)
+    assert [track.data["id"] for track in tracks] == [SECOND, SECOND]
+    tracks[0].data["autoplay"] = True
+    tracks[0].volume = 0.1
+    tracks[0].cleanup()
+    assert tracks[1].data.get("autoplay") is None
+    assert tracks[1].volume == 0.5
+    assert tracks[1].original.closed is False
+    assert "autoplay" not in resolved
+    assert extract.call_count == 1
+    create.assert_not_called()
+
+
+async def test_flat_entry_still_resolves_only_its_canonical_video(setup_mix, monkeypatch):
+    cache, extract, create = setup_mix
+    monkeypatch.setattr(cache, "schedule_cache", AsyncMock())
+    extract.side_effect = [
+        {"_type": "playlist", "entries": [{"id": SECOND, "url": "https://untrusted.example/audio"}]},
+        {"id": SECOND, "url": "https://media.googlevideo.com/audio"},
+    ]
+    [track] = await YTDLSource.from_url("https://www.youtube.com/playlist?list=PLexample", stream=True)
+    assert track.data["id"] == SECOND
+    assert extract.call_count == 2
+    assert extract.call_args.args == (f"https://www.youtube.com/watch?v={SECOND}",)
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize("video_id", ["../invalid", "short", "ＰＬ１２３４５６７８９", None])
+async def test_resolved_audio_with_invalid_id_never_reaches_cache(setup_mix, monkeypatch, video_id):
+    cache, extract, create = setup_mix
+    schedule = AsyncMock()
+    monkeypatch.setattr(cache, "schedule_cache", schedule)
+    extract.return_value = {"_type": "playlist", "entries": [
+        {"id": video_id, "url": "https://media.googlevideo.com/audio"},
+    ]}
+    assert not await YTDLSource.from_url("a new song", stream=True)
+    assert extract.call_count == 1
+    schedule.assert_not_awaited()
+    create.assert_not_called()
+
+
+async def test_resolved_search_prefers_cache_unless_recovering(setup_mix, monkeypatch):
+    cache, extract, create = setup_mix
+    cache._mp3_path(FIRST).write_bytes(b"audio")
+    schedule = AsyncMock()
+    monkeypatch.setattr(cache, "schedule_cache", schedule)
+    resolved = {"id": FIRST, "url": "https://media.googlevideo.com/audio?sig=private"}
+    extract.return_value = {"_type": "playlist", "entries": [resolved]}
+    [cached] = await YTDLSource.from_url("an uncached search phrase", stream=True)
+    assert cached.original.video_id == FIRST
+    assert cached.original.stream_url is None
+    [recovered] = await YTDLSource.from_url("an uncached search phrase", stream=True, allow_cache=False)
+    assert recovered.original.video_id is None
+    assert recovered.original.stream_url == resolved["url"]
+    assert extract.call_count == 2
+    schedule.assert_not_awaited()
+    create.assert_not_called()
+
+
 @pytest.fixture
 async def music():
     voice = Mock()
@@ -101,6 +181,114 @@ async def test_prefetch_is_shared_and_cancelled_on_reset(music, monkeypatch):
     voice.play.assert_not_called()
     assert player.current[1] is None
     assert not player.is_playing[1]
+
+
+async def test_prefetch_starts_while_queue_save_is_waiting(music, monkeypatch):
+    player, voice = music
+    first = queued_track(FIRST)
+    player.queue[1].put_nowait(first)
+    saving = asyncio.Event()
+    saved = asyncio.Event()
+    fetching = asyncio.Event()
+    fetched = asyncio.Event()
+
+    async def save(guild_id):
+        saving.set()
+        await saved.wait()
+
+    async def fetch(*args, **kwargs):
+        fetching.set()
+        await fetched.wait()
+        return []
+
+    monkeypatch.setattr(player, "_save_queue", save)
+    monkeypatch.setattr(YTDLSource, "from_mix_url", AsyncMock(side_effect=fetch))
+    advance = asyncio.create_task(player.play_next(1))
+    try:
+        await saving.wait()
+        await asyncio.sleep(0)
+        assert player.current[1] is first
+        assert fetching.is_set()
+        assert not advance.done()
+        assert not player.update_nowplaying_ui.await_count
+    finally:
+        saved.set()
+        fetched.set()
+        await advance
+
+
+@pytest.mark.parametrize("action", ["reset", "off"])
+async def test_early_prefetch_can_be_cancelled_during_save(music, monkeypatch, action):
+    player, voice = music
+    player.queue[1].put_nowait(queued_track(FIRST))
+    saving = asyncio.Event()
+    saved = asyncio.Event()
+    fetching = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def save(guild_id):
+        if not saving.is_set():
+            saving.set()
+            await saved.wait()
+
+    async def fetch(*args, **kwargs):
+        fetching.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(player, "_save_queue", save)
+    monkeypatch.setattr(YTDLSource, "from_mix_url", AsyncMock(side_effect=fetch))
+    advance = asyncio.create_task(player.play_next(1))
+    try:
+        await asyncio.wait_for(fetching.wait(), 1)
+        if action == "reset":
+            await player.reset_state(1)
+        else:
+            interaction = SimpleNamespace(guild=player.bot.get_guild(1), response=AsyncMock(), followup=AsyncMock())
+            await Music.autoplay_toggle.callback(player, interaction, "off")
+        await asyncio.wait_for(cancelled.wait(), 1)
+        assert 1 not in player._prefetch_tasks
+    finally:
+        saved.set()
+        await advance
+    assert voice.play.call_count == 1
+
+
+async def test_skip_uses_early_prefetch_while_previous_save_is_waiting(music, monkeypatch):
+    player, voice = music
+    first, second = queued_track(FIRST), queued_track(SECOND)
+    second.data["mix_index"] = 2
+    player.queue[1].put_nowait(first)
+    saving = asyncio.Event()
+    saved = asyncio.Event()
+    fetched = asyncio.Event()
+
+    async def save(guild_id):
+        if not saving.is_set():
+            saving.set()
+            await saved.wait()
+
+    async def fetch(*args, **kwargs):
+        fetched.set()
+        return [second]
+
+    monkeypatch.setattr(player, "_save_queue", save)
+    monkeypatch.setattr(YTDLSource, "from_mix_url", AsyncMock(side_effect=fetch))
+    advance = asyncio.create_task(player.play_next(1))
+    try:
+        await asyncio.wait_for(fetched.wait(), 1)
+        interaction = SimpleNamespace(guild=player.bot.get_guild(1), response=AsyncMock(), followup=AsyncMock(),
+                                      user=SimpleNamespace(mention="user"))
+        await Music.skip.callback(player, interaction)
+        await player.play_next_after_song(None, 1, expected=first, voice=voice)
+        assert player.current[1] is second
+    finally:
+        saved.set()
+        await advance
+    assert player.current[1] is second
+    assert voice.play.call_count == 2
 
 
 def queued_track(video_id):

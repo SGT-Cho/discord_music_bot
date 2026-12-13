@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import unicodedata
 from contextlib import contextmanager
 from unittest.mock import Mock
@@ -7,6 +8,7 @@ import pytest
 
 from music_bot import Music, YTDLManager, YTDLSource
 from src.cache.audio_cache import AudioCacheManager
+from src.cache.search import SearchEntry, SearchIndex, normalized
 
 
 @pytest.fixture
@@ -86,3 +88,89 @@ async def test_invalid_and_partial_files_do_not_enter_search(library):
     other = AudioCacheManager(str(library.cache_dir))
     assert await asyncio.gather(other.prepare_search(), other.prepare_search()) == [1, 1]
     assert await other.search("pending") == []
+
+
+@pytest.mark.parametrize("text", [
+    "ＢＬＯＣＫ_Ｂ — ＨＥＲ", "달빛\u0301 꿈", "가사 / Lyrics", "ℌ𝕖𝕣 ① Ⅳ",
+    "Straße\u200bİ", "한글\ufe0f·🎵", "বাংলা தமிழ் العربية", "\ud800__\x00",
+])
+def test_normalization_preserves_unicode_alphanumeric_rules(text):
+    expected = "".join(char for char in unicodedata.normalize("NFKC", text).casefold() if char.isalnum())
+    assert normalized(text) == expected
+
+
+async def test_exact_search_visits_only_matching_aliases(library, monkeypatch):
+    for number in range(80):
+        add(library, f"testTrack{number:02}", f"Moon - Dream {number}", "Moon")
+    await library.prepare_search()
+    monkeypatch.setattr(SearchEntry, "rank", Mock(side_effect=AssertionError("ranked unrelated tracks")))
+    assert [entry.video_id for entry in await library.search("Dream 37", exact=True)] == ["testTrack37"]
+    assert await library.search("missing song", exact=True) == []
+
+
+async def test_search_orders_ranks_and_replenishes_deleted_candidates(library):
+    add(library, "testTrack01", "Dream (Live)", "Moon")
+    add(library, "testTrack02", "X Dream Y", "Moon")
+    add(library, "testTrack03", "Dream", "Moon")
+    add(library, "testTrack04", "Dream", "Moon")
+    assert [entry.video_id for entry in await library.search("Dream", limit=4)] == [
+        "testTrack03", "testTrack04", "testTrack01", "testTrack02",
+    ]
+    library._mp3_path("testTrack03").unlink()
+    assert [entry.video_id for entry in await library.search("Dream", limit=2)] == [
+        "testTrack04", "testTrack01",
+    ]
+    assert [entry.video_id for entry in await library.search("Dream", exact=True, limit=2)] == ["testTrack04"]
+
+
+async def test_metadata_replacement_updates_exact_and_partial_aliases(library):
+    add(library, "testTrack01", "Old Sky", "Ocean")
+    add(library, "testTrack02", "Old Sky", "River")
+    assert len(await library.search("Old Sky", exact=True)) == 2
+    library._save_metadata("testTrack01", {"title": "New Moon", "uploader": "별빛"})
+    for exact in (False, True):
+        assert [entry.video_id for entry in await library.search("Old Sky", exact=exact)] == ["testTrack02"]
+        assert [entry.video_id for entry in await library.search("별빛 New Moon", exact=exact)] == ["testTrack01"]
+    library._save_metadata("testTrack01", {"title": "", "uploader": "별빛"})
+    assert await library.search("New Moon", exact=True) == []
+    assert await library.search("별빛 New", exact=False) == []
+
+
+def test_search_index_keeps_mapping_updates_consistent():
+    index = SearchIndex()
+    first = SearchEntry.build("testTrack01", {"title": "Sky", "uploader": "River"})
+    second = SearchEntry.build("testTrack02", {"title": "Sky", "uploader": "River"})
+    index.update({first.video_id: first, second.video_id: second})
+    assert dict(index) == {first.video_id: first, second.video_id: second}
+    assert list(index.ranked("sky", ["sky"], exact=True)) == [first, second]
+    assert index.pop(first.video_id) is first
+    assert list(index.ranked("sky", ["sky"], exact=True)) == [second]
+    index.clear()
+    assert not index
+    assert list(index.ranked("sky", ["sky"], exact=True)) == []
+
+
+@pytest.mark.parametrize("titles", [("",), ("New Moon",), ("", "New Moon")])
+async def test_metadata_changes_are_not_overwritten_by_initial_scan(library, monkeypatch, titles):
+    add(library, "testTrack01", "Old Sky", "River")
+    manager = AudioCacheManager(str(library.cache_dir))
+    snapshot_ready, release_scan = threading.Event(), threading.Event()
+    scan = manager._scan_index
+
+    def held_scan():
+        snapshot = scan()
+        snapshot_ready.set()
+        assert release_scan.wait(5)
+        return snapshot
+
+    monkeypatch.setattr(manager, "_scan_index", held_scan)
+    preparing = asyncio.create_task(manager.prepare_search())
+    try:
+        assert await asyncio.to_thread(snapshot_ready.wait, 5)
+        for title in titles:
+            manager._save_metadata("testTrack01", {"title": title, "uploader": "River"})
+    finally:
+        release_scan.set()
+    assert await preparing == bool(titles[-1])
+    assert await manager.search("Old Sky", exact=True) == []
+    assert bool(await manager.search("New Moon", exact=True)) == bool(titles[-1])
