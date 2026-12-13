@@ -1,7 +1,7 @@
 import logging
 import asyncio
-from typing import List, Optional, Union
-import yt_dlp
+from itertools import islice
+from typing import List, Optional
 
 from .url_detector import URLDetector, SourceType
 from .spotify_resolver import SpotifyResolver
@@ -21,6 +21,7 @@ class SourceResolver:
             'no_warnings': True,
             'extract_flat': True,
             'skip_download': True,
+            'playlistend': 20,
         }
     
     async def resolve_to_youtube(self, url_or_query: str, loop=None) -> List[str]:
@@ -111,22 +112,19 @@ class SourceResolver:
     
     async def _resolve_soundcloud(self, url: str, loop) -> List[str]:
         """Handle a SoundCloud URL"""
-        try:
-            # Extract SoundCloud metadata via yt-dlp (managed context manager prevents leaks)
+        def extract_queries():
+            # Construction, lazy playlist reads and cleanup all belong to the
+            # worker. Cancelling its waiter cannot close an active extractor.
             ytdl_manager = YTDLManager.get_instance()
             with ytdl_manager.get_ytdl(self.ytdl_opts) as ytdl:
-                data = await loop.run_in_executor(
-                    None, lambda: ytdl.extract_info(url, download=False)
-                )
-            
-            if not data:
-                return []
-            
-            # Extract track info
-            if data.get('_type') == 'playlist':
-                # Playlist
+                data = ytdl.extract_info(url, download=False)
+                if not data:
+                    return []
+
+                entries = (islice(data.get('entries') or (), 20)
+                           if data.get('_type') == 'playlist' else (data,))
                 search_queries = []
-                for entry in data.get('entries', [])[:20]:  # up to 20 tracks
+                for entry in entries:
                     if entry:
                         title = entry.get('title', '')
                         uploader = entry.get('uploader', '')
@@ -134,14 +132,9 @@ class SourceResolver:
                             query = f"{uploader} - {title}" if uploader else title
                             search_queries.append(f"ytsearch1:{query}")
                 return search_queries
-            else:
-                # Single track
-                title = data.get('title', '')
-                uploader = data.get('uploader', '')
-                if title:
-                    query = f"{uploader} - {title}" if uploader else title
-                    return [f"ytsearch1:{query}"]
-            
+
+        try:
+            return await loop.run_in_executor(None, extract_queries)
         except Exception as e:
             logger.error(f"Error resolving SoundCloud URL: {redact_input(e)}")
         
