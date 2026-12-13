@@ -25,6 +25,9 @@ class _PipeAudio(discord.FFmpegPCMAudio):
                 if not chunk or source.closed.is_set():
                     break
                 pipe.write(chunk)
+                # Partial network reads can be smaller than stdin's buffer.
+                # Deliver them before waiting for the next network read.
+                pipe.flush()
         except (ValueError, OSError) as error:
             if not source.closed.is_set():
                 logger.warning("FFmpeg input closed (%s)", type(error).__name__)

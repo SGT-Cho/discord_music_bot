@@ -85,18 +85,26 @@ class ConnectionMonitor:
             return
 
         self._running = True
+        task = asyncio.current_task()
+        self._task = task
         logger.info(f"Connection monitoring started (interval: {interval}s, "
                    f"thresholds: warn={self.warning_threshold}, "
                    f"critical={self.critical_threshold}, "
                    f"emergency={self.emergency_threshold})")
 
-        while self._running:
-            try:
-                await self._check_connections()
-            except Exception as e:
-                logger.error(f"Connection monitoring error: {e}")
+        try:
+            while self._running:
+                try:
+                    await self._check_connections()
+                except Exception as e:
+                    logger.error(f"Connection monitoring error: {e}")
 
-            await asyncio.sleep(interval)
+                await asyncio.sleep(interval)
+        finally:
+            # A reload can start a replacement before this task finishes.
+            if self._task is task:
+                self._task = None
+                self._running = False
 
     def stop_monitoring(self) -> None:
         """Stop monitoring"""
@@ -111,13 +119,9 @@ class ConnectionMonitor:
             return
 
         try:
-            connections = psutil.net_connections(kind='tcp')
-            count = len(connections)
+            count, states = await asyncio.to_thread(self._connection_summary)
             self._last_count = count
             self._check_count += 1
-
-            # Categorize connections by state
-            states = self._categorize_connections(connections)
 
             if count >= self.emergency_threshold:
                 logger.critical(
@@ -170,6 +174,12 @@ class ConnectionMonitor:
             states[state] = states.get(state, 0) + 1
         return states
 
+    def _connection_summary(self):
+        # Enumerating sockets can block on /proc or the operating system.
+        # Keep both the scan and its aggregation off the Discord event loop.
+        connections = psutil.net_connections(kind='tcp')
+        return len(connections), self._categorize_connections(connections)
+
     def get_current_count(self) -> int:
         """Return the last observed connection count"""
         return self._last_count
@@ -185,15 +195,14 @@ class ConnectionMonitor:
             return {'error': 'psutil not available', 'count': -1}
 
         try:
-            connections = psutil.net_connections(kind='tcp')
-            states = self._categorize_connections(connections)
+            count, states = await asyncio.to_thread(self._connection_summary)
 
             return {
-                'count': len(connections),
+                'count': count,
                 'states': states,
                 'warning_threshold': self.warning_threshold,
                 'critical_threshold': self.critical_threshold,
-                'status': self._get_status_level(len(connections)),
+                'status': self._get_status_level(count),
                 'check_count': self._check_count
             }
         except Exception as e:
@@ -234,7 +243,7 @@ async def quick_connection_check() -> int:
     if not PSUTIL_AVAILABLE:
         return -1
     try:
-        connections = psutil.net_connections(kind='tcp')
+        connections = await asyncio.to_thread(psutil.net_connections, kind='tcp')
         return len(connections)
     except Exception:
         return -1

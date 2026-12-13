@@ -100,38 +100,10 @@ class YTDLManager:
                     logger.debug(f"YoutubeDL instance closed (active: {self._active_count})")
 
     def _cleanup_ytdl_instance(self, ytdl: youtube_dl.YoutubeDL) -> None:
-        """
-        Clean up a YoutubeDL instance's internal resources
-
-        Calls yt-dlp's close() method to release HTTP connections and other resources
-        """
-        try:
-            if hasattr(ytdl, 'close') and callable(ytdl.close):
-                ytdl.close()
-                logger.debug("YoutubeDL.close() called successfully")
-
-            # Extra cleanup: internal cache
-            if hasattr(ytdl, '_download_retcode'):
-                ytdl._download_retcode = None
-
-            # Extra HTTP handler cleanup (in case close() missed it)
-            if hasattr(ytdl, '_opener') and ytdl._opener is not None:
-                try:
-                    ytdl._opener.close()
-                except Exception:
-                    pass
-                ytdl._opener = None
-
-            # Remove urlopen reference
-            if hasattr(ytdl, 'urlopen'):
-                ytdl.urlopen = None
-
-            # Remove params reference (saves memory)
-            if hasattr(ytdl, 'params'):
-                ytdl.params = None
-
-        except Exception as e:
-            logger.debug(f"Minor cleanup issue (safe to ignore): {e}")
+        """Release the transport and registered resources through yt-dlp."""
+        # Accessing the deprecated _opener property after close() constructs
+        # another request director. Let close() own its internal resource tree.
+        ytdl.close()
 
     def get_stats(self) -> Dict[str, int]:
         """

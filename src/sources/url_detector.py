@@ -20,8 +20,10 @@ class SourceType(Enum):
 _VIDEO = re.compile(r"[a-zA-Z0-9_-]{11}")
 _PLAYLIST = re.compile(r"[a-zA-Z0-9_-]{2,128}")
 _SPOTIFY = re.compile(r"(track|album|playlist|artist)[:/]([a-zA-Z0-9]{1,64})")
+# The double slash also covers a scheme anywhere in a query. Avoid matching
+# an unbounded scheme prefix again at every character of a long title.
 _LINK = re.compile(
-    r"(?i)(?:[a-z][a-z0-9+.-]*://|//|\\|^(?:[a-z][a-z0-9+.-]*:[^\s]|www\.)"
+    r"(?i)(?://|\\|^(?:[a-z][a-z0-9+.-]*:[^\s]|www\.)"
     r"|(?:^|\s)(?:[\w-]+\.)+[a-z]{2,}(?=[:/?#\s]|$)|(?:\d{1,3}\.){3}\d{1,3})"
 )
 

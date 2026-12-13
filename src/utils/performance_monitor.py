@@ -1,3 +1,4 @@
+import asyncio
 import time
 import logging
 from functools import wraps
@@ -14,15 +15,19 @@ class PerformanceMonitor:
     
     def start_timer(self, operation: str) -> None:
         """Start a timer"""
-        self.start_times[operation] = time.time()
+        self.start_times[operation] = time.perf_counter()
     
     def end_timer(self, operation: str) -> Optional[float]:
         """Stop the timer and record latency"""
-        if operation not in self.start_times:
+        started = self.start_times.pop(operation, None)
+        if started is None:
             return None
-        
-        elapsed = time.time() - self.start_times[operation]
-        
+
+        elapsed = time.perf_counter() - started
+        self._record_latency(operation, elapsed)
+        return elapsed
+
+    def _record_latency(self, operation: str, elapsed: float) -> None:
         if operation not in self.latency_records:
             self.latency_records[operation] = []
         
@@ -32,9 +37,6 @@ class PerformanceMonitor:
         if len(self.latency_records[operation]) > 100:
             self.latency_records[operation].pop(0)
         
-        del self.start_times[operation]
-        return elapsed
-    
     def get_average_latency(self, operation: str) -> Optional[float]:
         """Compute average latency"""
         if operation not in self.latency_records or not self.latency_records[operation]:
@@ -75,29 +77,23 @@ def measure_performance(operation_name: str):
     def decorator(func):
         @wraps(func)
         async def async_wrapper(*args, **kwargs):
-            performance_monitor.start_timer(operation_name)
+            started = time.perf_counter()
             try:
-                result = await func(*args, **kwargs)
-                elapsed = performance_monitor.end_timer(operation_name)
-                if elapsed:
-                    logger.debug(f"{operation_name} took {elapsed:.3f}s")
-                return result
-            except Exception:
-                performance_monitor.end_timer(operation_name)
-                raise
+                return await func(*args, **kwargs)
+            finally:
+                elapsed = time.perf_counter() - started
+                performance_monitor._record_latency(operation_name, elapsed)
+                logger.debug("%s took %.3fs", operation_name, elapsed)
         
         @wraps(func)
         def sync_wrapper(*args, **kwargs):
-            performance_monitor.start_timer(operation_name)
+            started = time.perf_counter()
             try:
-                result = func(*args, **kwargs)
-                elapsed = performance_monitor.end_timer(operation_name)
-                if elapsed:
-                    logger.debug(f"{operation_name} took {elapsed:.3f}s")
-                return result
-            except Exception:
-                performance_monitor.end_timer(operation_name)
-                raise
+                return func(*args, **kwargs)
+            finally:
+                elapsed = time.perf_counter() - started
+                performance_monitor._record_latency(operation_name, elapsed)
+                logger.debug("%s took %.3fs", operation_name, elapsed)
         
         if asyncio.iscoroutinefunction(func):
             return async_wrapper
@@ -105,5 +101,3 @@ def measure_performance(operation_name: str):
             return sync_wrapper
     
     return decorator
-
-import asyncio

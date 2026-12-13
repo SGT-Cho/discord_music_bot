@@ -51,7 +51,10 @@ class MediaStream:
             try:
                 if self.response is None:
                     self._connect()
-                data = self.response.raw.read(size)
+                # Pass available bytes to FFmpeg without waiting for an entire
+                # block. The HTTP reader may receive a smaller TLS/socket chunk.
+                raw = self.response.raw
+                data = getattr(raw, "read1", raw.read)(size)
                 if data:
                     self.offset += len(data)
                     return data
