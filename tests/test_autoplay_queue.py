@@ -355,6 +355,39 @@ async def test_late_cache_recovers_failed_network_before_next_track(music, setup
     assert player.queue[1].qsize() == 1
 
 
+@pytest.mark.parametrize("remote_available", [True, False])
+async def test_cache_finishing_during_recovery_supersedes_new_network_attempt(
+        music, setup_mix, monkeypatch, remote_available):
+    player, voice = music
+    cache, _, create = setup_mix
+    player.autoplay[1] = False
+    original = await YTDLSource._stream_track(
+        {"id": FIRST, "url": "https://media.googlevideo.com/expired"}, "url", allow_cache=False,
+    )
+    player.current[1] = original
+    original.volume = 0.75
+    player.queue[1].put_nowait(queued_track(SECOND))
+
+    async def refresh(url, **options):
+        assert not options["allow_cache"]
+        cache._mp3_path(FIRST).write_bytes(b"completed while refreshing")
+        if not remote_available:
+            return []
+        return [await YTDLSource._stream_track(
+            {"id": FIRST, "url": "https://media.googlevideo.com/new"}, url, allow_cache=False,
+        )]
+
+    monkeypatch.setattr(YTDLSource, "from_url", refresh)
+    await player.play_next_after_song(discord.ClientException("HTTP 403"), 1, expected=original, voice=voice)
+    replacement = player.current[1]
+    assert replacement.data["id"] == FIRST
+    assert replacement.original.video_id == FIRST
+    assert replacement.original.stream_url is None
+    assert replacement.volume == 0.75 and player.queue[1].qsize() == 1
+    voice.play.assert_called_once()
+    create.assert_not_called()
+
+
 async def test_mix_advances_beyond_duplicate_page_and_remembers_position(music, setup_mix):
     player, voice = music
     cache, extract, _ = setup_mix
@@ -406,3 +439,17 @@ async def test_recovery_bypasses_broken_local_file_and_preserves_playback(music,
     assert replacement.data["autoplay"] is True
     assert voice.play.call_args.kwargs["bitrate"] == 256
     assert replacement._recovery_attempts == 1
+
+
+async def test_failed_local_file_is_not_reused_by_subsequent_stream_recovery(music, setup_mix, monkeypatch):
+    player, _ = music
+    cache, _, _ = setup_mix
+    cache._mp3_path(FIRST).write_bytes(b"broken")
+    failed = YTDLSource._cached_track(FIRST)
+    failed.original.playing_file = True
+    refreshed = queued_track(FIRST)
+    lookup = AsyncMock(side_effect=[[refreshed], []])
+    monkeypatch.setattr(YTDLSource, "from_url", lookup)
+    assert await player._recover_track(failed) is refreshed
+    assert await player._recover_track(refreshed) is None
+    assert lookup.await_count == 2

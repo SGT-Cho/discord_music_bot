@@ -1265,7 +1265,8 @@ class Music(commands.Cog):
         video_id = self._get_video_id_from_track(track)
         if not video_id:
             return None
-        if not getattr(track.original, "playing_file", False):
+        failed_local = getattr(track.original, "playing_file", False) or getattr(track, "_failed_local", False)
+        if not failed_local:
             cached = YTDLSource._cached_track(video_id, track.title)
             if cached:
                 return cached
@@ -1273,7 +1274,18 @@ class Music(commands.Cog):
         tracks = await YTDLSource.from_url(
             track.video_url, loop=self.bot.loop, stream=True, playlist_items_limit=1, allow_cache=False,
         )
-        return tracks[0] if tracks else None
+        replacement = tracks[0] if tracks else None
+        if not failed_local:
+            # The cache worker can finish during the lookup, even when the
+            # refreshed network request fails. Keep the same song in that case.
+            cached = YTDLSource._cached_track(video_id, track.title)
+            if cached:
+                if replacement:
+                    replacement.cleanup()
+                return cached
+        elif replacement:
+            replacement._failed_local = True
+        return replacement
 
     async def play_next_after_song(self, error, guild_id, *, expected=None, voice=None):
         current = self.current.get(guild_id)
